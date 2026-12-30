@@ -44,18 +44,22 @@ pub struct Thread {
     pub summary: String,
 }
 
+/// A project's chat and the threads it started.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Project {
+pub struct Chat {
+    /// The project's own ID.
     pub id: String,
     pub name: String,
     pub directory: String,
     pub brief: String,
     /// The session that holds the project's chat.
     pub session: String,
+    /// How many threads may work at once.
+    pub limit: u64,
     pub threads: Vec<Thread>,
 }
 
-impl Project {
+impl Chat {
     pub fn parse(value: &Value) -> Option<Self> {
         Some(Self {
             id: text(value, "id")?,
@@ -63,11 +67,12 @@ impl Project {
             directory: text(value, "directory")?,
             brief: text(value, "brief").unwrap_or_default(),
             session: text(value, "sessionID")?,
+            limit: value["limit"].as_u64()?,
             threads: value["threads"].as_array()?.iter().filter_map(Thread::parse).collect(),
         })
     }
 
-    /// Whether `session` is this project's chat or one of its threads.
+    /// Whether `session` is this chat or one of its threads.
     pub fn holds(&self, session: &str) -> bool {
         self.session == session || self.threads.iter().any(|t| t.session.as_deref() == Some(session))
     }

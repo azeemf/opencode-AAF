@@ -38,8 +38,10 @@ export const Thread = Schema.Struct({
 
 export interface Project extends Schema.Schema.Type<typeof Project> {}
 export const Project = Schema.Struct({
+  /** OpenCode's own project ID: a project has one chat. */
   id: Schema.String,
   name: Schema.String,
+  /** The folder the chat works in, and new worktrees start from. */
   directory: Schema.String,
   /** What every thread should know. The chat and each thread read it as instructions. */
   brief: Schema.String,
@@ -56,12 +58,11 @@ export const Overview = Schema.Struct({ ...Project.fields, threads: Schema.Array
 })
 export interface Overview extends Schema.Schema.Type<typeof Overview> {}
 
-const Name = Schema.Trim.check(Schema.isNonEmpty())
 const Limit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))
 const errors = { not_found: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })) }
 
 /**
- * The project chat plugin's RPC. Projects belong to the server, not a Location, so any Location answers for all of
+ * The project chat plugin's RPC. Chats belong to the server, not a Location, so any Location answers for all of
  * them. `changed` names the project to read again.
  */
 export const Definition = Rpc.define({
@@ -71,10 +72,9 @@ export const Definition = Rpc.define({
       input: Schema.toStandardSchemaV1(Schema.Struct({})),
       output: Schema.toStandardSchemaV1(Schema.Array(Overview)),
     },
-    create: {
-      input: Schema.toStandardSchemaV1(
-        Schema.Struct({ name: Name, directory: Schema.String, brief: optional(Schema.String) }),
-      ),
+    /** The chat of the project that owns `directory`, which is created when the project has none. */
+    open: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({ directory: Schema.String })),
       output: Schema.toStandardSchemaV1(Overview),
       errors: {
         invalid_directory: Schema.toStandardSchemaV1(Schema.Struct({ directory: Schema.String })),
@@ -84,7 +84,6 @@ export const Definition = Rpc.define({
       input: Schema.toStandardSchemaV1(
         Schema.Struct({
           id: Schema.String,
-          name: optional(Name),
           brief: optional(Schema.String),
           limit: optional(Limit),
         }),
@@ -92,7 +91,7 @@ export const Definition = Rpc.define({
       output: Schema.toStandardSchemaV1(Overview),
       errors,
     },
-    /** Forgets the project and stops its threads. Their sessions stay. */
+    /** Forgets the chat, its brief and its threads, and stops the threads. The project and every session stay. */
     remove: {
       input: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })),
       output: Schema.toStandardSchemaV1(Schema.Struct({})),

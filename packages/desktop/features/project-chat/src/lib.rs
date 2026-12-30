@@ -1,9 +1,8 @@
-//! Project chats: one ongoing chat per project whose agent hands work to threads, each a session of
-//! its own (`packages/core/src/plugin/project-chat.ts`).
+//! A project's chat and its threads: one ongoing chat per project whose agent hands work to threads,
+//! each a session of its own (`packages/core/src/plugin/project-chat.ts`).
 //!
-//! [`view::page`] lists the active server's projects over Home, and [`view::beside`] keeps a
-//! project's threads next to its chat and next to each thread. The page is Home's, not a route of
-//! its own, so the shell's many `match`es on `Route` stay as upstream has them.
+//! They show where the project already does: [`view::home_section`] on its Home, [`view::beside`]
+//! next to its sessions, [`view::settings_section`] in its settings.
 
 #![forbid(unsafe_code)]
 
@@ -14,15 +13,15 @@ pub mod view;
 use opencode_kit::servers::ServerKey;
 use rune::{Icon, TextEdit, Tx};
 
-pub use model::{Project, Status, Thread};
-pub use request::{Failure, Job, Reply, execute};
+pub use model::{Chat, Status, Thread};
+pub use request::{Change, Failure, Job, Reply, execute};
 
 /// The SSE event the server sends when a project or one of its threads changes.
 pub const CHANGED_EVENT: &str = "rpc.opencode.project-chat.changed";
 
 /// Seconds before a failed read is tried again: a server that just started has not loaded its plugins yet.
 const RETRY_S: f64 = 3.0;
-/// Failures in a row after which only an open page, or a change on the server, reads again.
+/// Failures in a row after which only Home, or a change on the server, reads again.
 const HIDDEN_TRIES: u8 = 5;
 
 pub static ICON: Icon = Icon {
@@ -31,7 +30,7 @@ pub static ICON: Icon = Icon {
     body: r#"<path d="M2.5 2.5H13.5V8.5H7L4.5 11V8.5H2.5V2.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8.5 11H13.5M8.5 13.5H11.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
-/// The read of the active server's projects.
+/// The read of the active server's chats.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Load {
     #[default]
@@ -83,15 +82,13 @@ fn step(load: &mut Load, event: LoadEvent<'_>) -> bool {
     read
 }
 
-/// What the page's right side shows.
+/// The project settings' edit of the brief.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Pane {
-    /// The selected project, or the first.
+pub enum Edit {
     #[default]
-    Project,
-    New { directory: String },
-    Edit { id: String },
-    /// Asks before the project is forgotten.
+    Closed,
+    Brief { id: String },
+    /// Asks before the chat is forgotten.
     Remove { id: String },
 }
 
@@ -106,29 +103,36 @@ pub enum Write {
 
 #[derive(Default)]
 pub struct State {
-    pub page_open: bool,
     /// The server the rest of this state came from.
     pub server: Option<ServerKey>,
     pub load: Load,
-    pub projects: Vec<Project>,
-    pub selected: Option<String>,
-    pub pane: Pane,
+    pub chats: Vec<Chat>,
+    /// The folder whose chat is being opened.
+    pub opening: Option<String>,
+    pub edit: Edit,
     pub write: Write,
-    pub name: TextEdit,
     pub brief: TextEdit,
+    /// Whether the thread lists show every finished thread.
+    pub all_threads: bool,
 }
 
 impl State {
-    pub fn shown_project(&self) -> Option<&Project> {
-        self.selected
-            .as_ref()
-            .and_then(|id| self.projects.iter().find(|p| p.id == *id))
-            .or_else(|| self.projects.first())
+    /// The chat of the project `id` at `directory`.
+    pub fn chat_of(&self, id: &str, directory: &str) -> Option<&Chat> {
+        self.chats.iter().find(|c| c.id == id).or_else(|| self.chats.iter().find(|c| opencode_kit::path::same(&c.directory, directory)))
     }
 
-    pub fn project_of(&self, session: &str) -> Option<&Project> {
-        self.projects.iter().find(|p| p.holds(session))
+    /// The chat `session` is, or is a thread of.
+    pub fn chat_with(&self, session: &str) -> Option<&Chat> {
+        self.chats.iter().find(|c| c.holds(session))
     }
+}
+
+/// One of the project's own sessions, for the list beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
 }
 
 /// Object-safe host boundary implemented in `apps/desktop/src/surfaces/project_chat.rs`.
@@ -139,45 +143,15 @@ pub trait ProjectChatHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedbac
     fn active_server(&self) -> ServerKey;
     /// Whether the active server answers requests.
     fn connected(&self) -> bool;
+    fn on_home(&self) -> bool;
     /// Runs `job` against the active server and hands its [`Reply`] to [`apply`].
     fn spawn_job(&mut self, job: Job);
-    fn on_home(&self) -> bool;
-    /// Shows Home, which the page draws over.
-    fn show_home(&mut self, tx: &mut Tx);
     fn open_session(&mut self, id: &str, tx: &mut Tx);
-    /// Folders to offer for a new project, the likeliest first.
-    fn folders(&self) -> Vec<String>;
-    fn tilde(&self, directory: &str) -> String;
-    fn collapsed_sidebar_slot(&self) -> rune::El;
-    fn header_window_drag(&self) -> bool;
-}
-
-/// Whether the page is what the window shows. The caller checks for Settings.
-pub fn page_shown(s: &dyn ProjectChatHost) -> bool {
-    s.project_chat().page_open && s.on_home()
-}
-
-/// Opens the page, or goes back to Home from it.
-pub fn toggle(s: &mut dyn ProjectChatHost, tx: &mut Tx) {
-    let open = !page_shown(s);
-    s.show_home(tx);
-    let st = s.project_chat_mut();
-    st.page_open = open;
-    // Another window may have changed the projects while this one had no reason to read them.
-    if open && matches!(st.load, Load::Unsupported) {
-        st.load = Load::Idle;
-    }
-    tx.instant();
-}
-
-/// Home's own button leaves the page for Home. Returns whether it did.
-pub fn leave_to_home(s: &mut dyn ProjectChatHost, tx: &mut Tx) -> bool {
-    if !page_shown(s) {
-        return false;
-    }
-    s.project_chat_mut().page_open = false;
-    tx.instant();
-    true
+    fn new_session(&mut self, directory: &str, tx: &mut Tx);
+    /// The newest sessions of `chat`'s project that are neither the chat nor its threads.
+    fn sessions(&self, chat: &Chat) -> Vec<Session>;
+    /// Marks each thread's session as one wherever sessions are listed.
+    fn mark_threads(&mut self, before: &[Chat]);
 }
 
 /// Notes a change the server announced. The next [`poll`] reads it.
@@ -188,24 +162,17 @@ pub fn changed(s: &mut dyn ProjectChatHost) -> bool {
 
 pub fn poll(s: &mut dyn ProjectChatHost, now: f64, tx: &mut Tx) -> bool {
     let mut redraw = false;
-    let on_home = s.on_home();
     let server = s.active_server();
     // Each write marks the tracked state as changed, so look before touching it.
     if s.project_chat_untracked().server.as_ref() != Some(&server) {
-        let st = s.project_chat_mut();
-        *st = State { page_open: st.page_open, server: Some(server), ..State::default() };
-        redraw = true;
-    }
-    if s.project_chat_untracked().page_open && !on_home {
-        s.project_chat_mut().page_open = false;
+        *s.project_chat_mut() = State { server: Some(server), ..State::default() };
         redraw = true;
     }
     if !s.connected() {
         return redraw;
     }
-    let st = s.project_chat_untracked();
-    let shown = st.page_open;
-    let mut load = st.load.clone();
+    let shown = s.on_home();
+    let mut load = s.project_chat_untracked().load.clone();
     if step(&mut load, LoadEvent::Tick { now, shown }) {
         s.project_chat_mut().load = load;
         s.spawn_job(Job::List);
@@ -222,34 +189,47 @@ pub fn poll(s: &mut dyn ProjectChatHost, now: f64, tx: &mut Tx) -> bool {
 pub fn apply(s: &mut dyn ProjectChatHost, reply: Reply, tx: &mut Tx) {
     let now = s.clock();
     match reply {
-        Reply::Listed(Ok(projects)) => {
+        Reply::Listed(Ok(chats)) => {
             let st = s.project_chat_mut();
-            st.projects = projects;
+            let before = std::mem::replace(&mut st.chats, chats);
             step(&mut st.load, LoadEvent::Read);
+            s.mark_threads(&before);
         }
         Reply::Listed(Err(Failure::Unsupported)) => {
             let st = s.project_chat_mut();
-            st.projects.clear();
+            let before = std::mem::take(&mut st.chats);
             step(&mut st.load, LoadEvent::Unsupported);
+            s.mark_threads(&before);
         }
         Reply::Listed(Err(Failure::Said(message))) => {
             step(&mut s.project_chat_mut().load, LoadEvent::Failed { now, message: &message });
         }
-        Reply::Created(Ok(project)) => {
-            let session = project.session.clone();
+        Reply::Opened(Ok(chat)) => {
+            let session = chat.session.clone();
             let st = s.project_chat_mut();
-            st.write = Write::Idle;
-            st.pane = Pane::Project;
-            st.selected = Some(project.id.clone());
-            st.projects.insert(0, project);
-            // Straight into the chat, whose composer is where the work starts.
-            s.open_session(&session, tx);
+            // The user may have gone elsewhere while the server made it.
+            let wanted = st.opening.take().is_some();
+            match st.chats.iter_mut().find(|c| c.id == chat.id) {
+                Some(known) => *known = chat,
+                None => st.chats.insert(0, chat),
+            }
+            if wanted {
+                s.open_session(&session, tx);
+            }
+        }
+        Reply::Opened(Err(failure)) => {
+            s.project_chat_mut().opening = None;
+            let message = failure.message();
+            s.toast_fail(opencode_i18n::t!("rune.projectChat.openFailed").to_owned(), message);
         }
         Reply::Wrote(Ok(())) => {
             let st = s.project_chat_mut();
             st.write = Write::Idle;
-            st.pane = Pane::Project;
+            st.edit = Edit::Closed;
             step(&mut st.load, LoadEvent::Changed);
+        }
+        Reply::Wrote(Err(failure)) => {
+            s.project_chat_mut().write = Write::Failed(failure.message());
         }
         Reply::Stopped(Ok(())) => {
             step(&mut s.project_chat_mut().load, LoadEvent::Changed);
@@ -258,66 +238,51 @@ pub fn apply(s: &mut dyn ProjectChatHost, reply: Reply, tx: &mut Tx) {
             let message = failure.message();
             s.toast_fail(opencode_i18n::t!("rune.projectChat.stopFailed").to_owned(), message);
         }
-        Reply::Created(Err(failure)) | Reply::Wrote(Err(failure)) => {
-            s.project_chat_mut().write = Write::Failed(failure.message());
-        }
     }
     tx.instant();
 }
 
-fn select(s: &mut dyn ProjectChatHost, id: &str, tx: &mut Tx) {
-    let st = s.project_chat_mut();
-    st.selected = Some(id.to_owned());
-    show(st, Pane::Project);
-    tx.instant();
-}
-
-fn show(st: &mut State, pane: Pane) {
-    st.pane = pane;
-    if st.write != Write::Sending {
-        st.write = Write::Idle;
+/// Opens the chat of the project at `directory`. The server makes it the first time, and again if
+/// its session was deleted.
+pub fn open_chat(s: &mut dyn ProjectChatHost, directory: &str, tx: &mut Tx) {
+    if s.project_chat().opening.is_some() {
+        return;
     }
-}
-
-fn start_new(s: &mut dyn ProjectChatHost, tx: &mut Tx) {
-    let directory = s.folders().into_iter().next().unwrap_or_default();
-    let st = s.project_chat_mut();
-    st.name.replace_text("");
-    st.brief.replace_text("");
-    st.name.focused = true;
-    show(st, Pane::New { directory });
+    s.project_chat_mut().opening = Some(directory.to_owned());
+    s.spawn_job(Job::Open { directory: directory.to_owned() });
     tx.instant();
 }
 
-fn start_edit(s: &mut dyn ProjectChatHost, id: &str, tx: &mut Tx) {
+fn show(s: &mut dyn ProjectChatHost, edit: Edit, tx: &mut Tx) {
     let st = s.project_chat_mut();
-    let Some(project) = st.projects.iter().find(|p| p.id == id).cloned() else { return };
-    st.name.replace_text(&project.name);
-    st.brief.replace_text(&project.brief);
-    show(st, Pane::Edit { id: project.id });
-    tx.instant();
-}
-
-fn cancel(s: &mut dyn ProjectChatHost, tx: &mut Tx) {
-    show(s.project_chat_mut(), Pane::Project);
+    if st.write == Write::Sending {
+        return;
+    }
+    if let Edit::Brief { id } = &edit
+        && let Some(brief) = st.chats.iter().find(|c| c.id == *id).map(|c| c.brief.clone())
+    {
+        st.brief.replace_text(&brief);
+        st.brief.focused = true;
+    }
+    st.edit = edit;
+    st.write = Write::Idle;
     tx.instant();
 }
 
 fn submit(s: &mut dyn ProjectChatHost, tx: &mut Tx) {
     let st = s.project_chat();
-    let name = st.name.text.trim().to_owned();
-    let brief = st.brief.text.trim().to_owned();
-    if st.write == Write::Sending {
+    let job = match &st.edit {
+        Edit::Brief { id } => Job::Update { id: id.clone(), change: Change::Brief(st.brief.text.trim().to_owned()) },
+        Edit::Remove { id } => Job::Remove { id: id.clone() },
+        Edit::Closed => return,
+    };
+    send(s, job, tx);
+}
+
+fn send(s: &mut dyn ProjectChatHost, job: Job, tx: &mut Tx) {
+    if s.project_chat().write == Write::Sending {
         return;
     }
-    let job = match &st.pane {
-        Pane::New { directory } if !name.is_empty() && !directory.is_empty() => {
-            Job::Create { name, directory: directory.clone(), brief }
-        }
-        Pane::Edit { id } if !name.is_empty() => Job::Update { id: id.clone(), name, brief },
-        Pane::Remove { id } => Job::Remove { id: id.clone() },
-        Pane::New { .. } | Pane::Edit { .. } | Pane::Project => return,
-    };
     s.project_chat_mut().write = Write::Sending;
     s.spawn_job(job);
     tx.instant();

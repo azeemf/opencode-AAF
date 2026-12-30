@@ -433,6 +433,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     column
         .child(header)
         .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().pb(12.0).gap(8.0).children(home_main)))
+        .children(selected.and_then(|project| crate::project_chat::home_section(s, p, project)))
         .child(list)
         .scroll_bar_hover("home")
 }

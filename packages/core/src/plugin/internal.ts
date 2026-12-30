@@ -58,6 +58,7 @@ import { ModelResolver } from "../model-resolver.js"
 import { Mcp } from "../mcp/index.js"
 import { Npm } from "@opencode/util/npm"
 import { Permission } from "../permission.js"
+import { Project } from "../project.js"
 import { Reference } from "../reference.js"
 import { WebSearch } from "../websearch.js"
 import { Ripgrep } from "../ripgrep.js"
@@ -170,6 +171,7 @@ const nodes = [
   Formatter.node,
   Generate.node,
   GoalPlugin.locksNode,
+  Project.node,
   ProjectChatPlugin.locksNode,
   LocationWatcherPolicy.node,
   FileSystem.node,

@@ -568,7 +568,6 @@ fn shell(s: &App, p: &Pal, cx: &mut Cx<App>, zoom: f32) -> El {
         }
         let panel_body = draft_handoff(s, panel_body)
             .child(if s.settings_open() { settings_region(s, p, settings_sz) } else { match &*s.route {
-                Route::Home if crate::project_chat::shown(s) => crate::project_chat::page(s, p, panel_sz.0),
                 Route::Home if home_needs_panel => home_region(
                     s,
                     p,

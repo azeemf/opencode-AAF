@@ -10,6 +10,7 @@ import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Project } from "@opencode/core/project"
 import { Rpc } from "@opencode/core/rpc"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -29,7 +30,7 @@ const llmLayer = TestLLM.layer({ fallback: TestLLM.text("ok", "ok") })
 const it = testEffect(
   Layer.merge(
     llmLayer,
-    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node]), [
+    AppNodeBuilder.build(LayerNode.group([Session.node, Project.node, LocationServiceMap.node, Job.node, KV.node]), [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       Watcher.node.replace(Watcher.configured({ enabled: false })),
@@ -65,7 +66,8 @@ describe("project chat plugin", () => {
       Effect.gen(function* () {
         const directory = yield* repository()
         const seen = yield* model({ "Fix the parser": TestLLM.text("Fixed parser.ts", "fixed") })
-        const project = yield* call(directory, "create", { name: "Parser", directory, brief: "Use tabs." })
+        const project = yield* call(directory, "open", { directory })
+        yield* call(directory, "update", { id: project.id, brief: "Use tabs." })
 
         yield* ask(project, "START Fix the parser")
         const { threads } = yield* until(directory, (item) => item.threads[0]?.status === "done")
@@ -99,7 +101,7 @@ describe("project chat plugin", () => {
             .quiet(),
         )
         yield* model({ Nested: TestLLM.text("nested", "nested") })
-        const project = yield* call(directory, "create", { name: "Nested", directory })
+        const project = yield* call(directory, "open", { directory })
         yield* ask(project, "START Nested")
         const { threads } = yield* until(directory, (item) => item.threads[0]?.status === "done")
         expect(threads[0]?.directory).toEndWith("/nested/app")
@@ -123,7 +125,7 @@ describe("project chat plugin", () => {
           ),
           Second: TestLLM.text("two", "two"),
         })
-        const project = yield* call(directory, "create", { name: "Queue", directory })
+        const project = yield* call(directory, "open", { directory })
         yield* call(directory, "update", { id: project.id, limit: 1 })
 
         yield* ask(project, "START First")
@@ -147,7 +149,7 @@ describe("project chat plugin", () => {
         const directory = yield* repository()
         const seen = yield* model({ Endless: TestLLM.hangAfter() })
         const sessions = yield* Session.Service
-        const project = yield* call(directory, "create", { name: "Stop", directory })
+        const project = yield* call(directory, "open", { directory })
         yield* ask(project, "START Endless")
         const { threads } = yield* until(directory, (item) => item.threads[0]?.status === "working")
         const thread = Session.ID.make(threads[0]?.sessionID ?? "")
@@ -171,12 +173,37 @@ describe("project chat plugin", () => {
   )
 
   it.live(
+    "gives a project one chat, named after it, that survives its session being deleted",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* repository()
+        const sessions = yield* Session.Service
+        const first = yield* call(directory, "open", { directory })
+        expect(first.name).toBe(path.basename(directory))
+        const chat = yield* sessions.get(Session.ID.make(first.sessionID))
+        expect(first.id).toBe(chat.projectID)
+        expect(yield* call(directory, "open", { directory })).toEqual(first)
+
+        yield* call(directory, "update", { id: first.id, brief: "Use tabs." })
+        yield* Project.Service.use((projects) => projects.update({ projectID: chat.projectID, name: "Renamed" }))
+        yield* until(directory, (item) => item.name === "Renamed")
+
+        yield* sessions.remove(chat.id)
+        const again = yield* call(directory, "open", { directory })
+        expect(again).toMatchObject({ id: first.id, name: "Renamed", brief: "Use tabs." })
+        expect(again.sessionID).not.toBe(first.sessionID)
+        expect(yield* list(directory)).toHaveLength(1)
+      }),
+    15_000,
+  )
+
+  it.live(
     "works in the project's folder without version control, and gives a changed brief to its threads",
     () =>
       Effect.gen(function* () {
         const directory = (yield* tmpdirScoped()).path
         const seen = yield* model({ Look: TestLLM.text("looked", "looked") })
-        const project = yield* call(directory, "create", { name: "Plain", directory })
+        const project = yield* call(directory, "open", { directory })
         yield* ask(project, "START Look")
         const { threads } = yield* until(directory, (item) => item.threads[0]?.status === "done")
         expect(threads[0]).toMatchObject({ directory, worktree: false })

@@ -335,7 +335,6 @@ pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
         (
             matches!(rune::Tracked::untracked(&s.route), Route::Automations),
             matches!(rune::Tracked::untracked(&s.route), Route::Home) && *rune::Tracked::untracked(&s.gestures.home_open),
-            crate::project_chat::shown(s),
         ),
         // Native gutters are measured after layout, outside Tracked state. A list must
         // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
@@ -360,14 +359,13 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
         let settings_open = s.settings_open();
         let route = rune::Tracked::untracked(&s.route);
         let automations_open = *route == Route::Automations && !settings_open;
-        let projects_open = crate::project_chat::shown(s);
-        let home = *route == Route::Home && *rune::Tracked::untracked(&s.gestures.home_open) && !settings_open && !projects_open;
+        let home = *route == Route::Home && *rune::Tracked::untracked(&s.gestures.home_open) && !settings_open;
         let actions_inputs = (
             (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
             opencode_i18n::locale().id(),
             session_view::scroller::device_scale().to_bits(),
             crate::keymap::overrides::version(),
-            (home, automations_open, projects_open, settings_open),
+            (home, automations_open, settings_open),
             s.search_label(),
         );
         rune::region_with("sidebar-actions", actions_inputs, || {
@@ -375,7 +373,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash
                 .key("sidebar-actions")
                 .w_full()
                 .gap(3.0)
-                .children(actions(p, home, automations_open, projects_open, s.search_label()))
+                .children(actions(p, home, automations_open, s.search_label()))
         })
     });
     let header_slots = crate::plugin_host::sidebar_header_slots(s, p);
@@ -461,7 +459,7 @@ fn native_header(
     rune::region_with("sidebar-header", inputs, || build_row(None))
 }
 
-fn actions(p: &Pal, home: bool, automations_open: bool, projects_open: bool, search_label: &'static str) -> Vec<El> {
+fn actions(p: &Pal, home: bool, automations_open: bool, search_label: &'static str) -> Vec<El> {
     let new = action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
         .matched(super::titlebar::NAV_NEW).matched_crop().motion(GLIDE)
         .preserve_focus_on_press(true)
@@ -482,9 +480,7 @@ fn actions(p: &Pal, home: bool, automations_open: bool, projects_open: bool, sea
     let automations = action_row(p, "vertical-tabs-automations", &crate::automations::CLOCK, t!("automations.title"), vec![], automations_open)
         .matched(super::titlebar::NAV_AUTOMATIONS).matched_crop().motion(GLIDE)
         .on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx));
-    let projects = action_row(p, "vertical-tabs-project-chat", &crate::project_chat::ICON, t!("rune.projectChat.title"), vec![], projects_open)
-        .on_press(|s: &mut App, tx: &mut Tx| crate::project_chat::toggle(s, tx));
-    vec![new, home, search, automations, projects]
+    vec![new, home, search, automations]
 }
 
 /// The sidebar's list: shares `App::nav_surface` with `App::nav_order` so rendered order and

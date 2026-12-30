@@ -6,13 +6,14 @@ import { ProjectChat } from "@opencode/schema/project-chat"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { FSUtil } from "@opencode/util/fs-util"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import { Clock, Context, Effect, Layer, Option, Schema, Stream } from "effect"
+import { Cause, Clock, Context, Effect, Layer, Option, Schema, Stream } from "effect"
 import path from "path"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Environment } from "../environment/index.js"
 import { Job } from "../job.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
+import { Project } from "../project.js"
 import { Session } from "../session.js"
 import { SessionMessage } from "../session/message.js"
 import { originKey } from "../tool/plugin/cross-session.js"
@@ -65,6 +66,7 @@ export const Plugin = define({
     if (!(yield* Environment.Service).local) return
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
+    const projects = yield* Project.Service
     const locks = yield* Locks
 
     const projectKey = (id: string) => `project:${id}`
@@ -72,6 +74,12 @@ export const Plugin = define({
 
     const readProject = (id: string) =>
       ctx.storage.get(projectKey(id)).pipe(Effect.map((value) => Option.getOrUndefined(decodeProject(value))))
+    const readProjects = Effect.fn("ProjectChatPlugin.readProjects")(function* () {
+      const entries = yield* KV.scanAll(ctx.storage, projectKey(""), 100)
+      return entries
+        .flatMap((entry) => Option.toArray(decodeProject(entry.value)))
+        .toSorted((a, b) => b.createdAt - a.createdAt)
+    })
     const readThread = (projectID: string, id: string) =>
       ctx.storage.get(threadKey(projectID, id)).pipe(Effect.map((value) => Option.getOrUndefined(decodeThread(value))))
     const readThreads = Effect.fn("ProjectChatPlugin.readThreads")(function* (projectID: string) {
@@ -259,6 +267,70 @@ export const Plugin = define({
       if (thread.sessionID) yield* interrupt(Session.ID.make(thread.sessionID))
     })
 
+    const projectName = Effect.fn("ProjectChatPlugin.projectName")(function* (id: string, directory: string) {
+      const info = (yield* projects.list({ archived: true })).find((project) => project.id === id)
+      return info?.name || path.basename(info?.canonical ?? directory) || directory
+    })
+
+    // Chats made before they belonged to a project have IDs of their own, and are found by their folder.
+    const existing = Effect.fn("ProjectChatPlugin.existing")(function* (id: string, directory: string) {
+      const found = yield* readProject(id)
+      if (found) return found
+      return (yield* readProjects()).find((project) => project.directory === directory)
+    })
+
+    const open = Effect.fn("ProjectChatPlugin.open")(function* <E>(
+      directory: string,
+      invalid: (type: "invalid_directory", message: string, data: { directory: string }) => E,
+    ) {
+      const owner = yield* projects
+        .resolve(AbsolutePath.make(directory), { persist: false })
+        .pipe(
+          Effect.catchCause((cause) => Effect.fail(invalid("invalid_directory", Cause.pretty(cause), { directory }))),
+        )
+      // Folders that no project of their own claims share one project, but not one chat.
+      const id = owner.id === Project.ID.global ? `${owner.id}:${directory}` : owner.id
+      return yield* locks.withLock(id)(
+        Effect.gen(function* () {
+          const found = yield* existing(id, directory)
+          if (found) {
+            const session = yield* sessions.get(Session.ID.make(found.sessionID)).pipe(Effect.option)
+            if (Option.isSome(session)) {
+              if (session.value.time.archived) yield* sessions.unarchive(session.value.id).pipe(Effect.ignore)
+              return yield* overview(found)
+            }
+          }
+          // The chat is new, or its session was deleted and the brief and the threads are still here.
+          const now = yield* Clock.currentTimeMillis
+          const name = found?.name ?? (yield* projectName(id, directory))
+          const session = yield* sessions
+            .create({
+              location: Location.Ref.make({ directory: AbsolutePath.make(directory) }),
+              title: name,
+              metadata: { [metadataKey]: { projectID: found?.id ?? id } },
+              // Changes belong in threads, which the user can follow and stop one by one.
+              permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+            })
+            .pipe(Effect.mapError((error) => invalid("invalid_directory", message(error), { directory })))
+          const project: Info = {
+            id,
+            name,
+            directory: session.location.directory,
+            brief: "",
+            limit: DEFAULT_LIMIT,
+            createdAt: now,
+            ...found,
+            sessionID: session.id,
+            updatedAt: now,
+          }
+          yield* putInstructions(project, session.id, CHAT).pipe(Effect.orDie)
+          yield* ctx.storage.set(projectKey(project.id), project)
+          yield* changed(project.id)
+          return yield* overview(project)
+        }),
+      )
+    })
+
     const update = Effect.fn("ProjectChatPlugin.update")(
       function* (id: string, patch: Partial<Pick<Info, "name" | "brief" | "limit">>) {
         const project = yield* readProject(id)
@@ -266,8 +338,6 @@ export const Plugin = define({
         const next = { ...project, ...patch, updatedAt: yield* Clock.currentTimeMillis }
         yield* ctx.storage.set(projectKey(id), next)
         yield* changed(id)
-        if (next.name !== project.name)
-          yield* sessions.rename({ sessionID: Session.ID.make(next.sessionID), title: next.name }).pipe(Effect.ignore)
         if (next.name !== project.name || next.brief !== project.brief) {
           yield* putInstructions(next, next.sessionID, CHAT).pipe(Effect.ignore)
           yield* Effect.forEach(
@@ -287,45 +357,9 @@ export const Plugin = define({
       .register(ProjectChat.Definition, {
         list: () =>
           Effect.gen(function* () {
-            const entries = yield* KV.scanAll(ctx.storage, projectKey(""), 100)
-            const projects = entries.flatMap((entry) => Option.toArray(decodeProject(entry.value)))
-            return yield* Effect.forEach(
-              projects.toSorted((a, b) => b.createdAt - a.createdAt),
-              overview,
-            )
+            return yield* Effect.forEach(yield* readProjects(), overview)
           }),
-        create: (input, context) =>
-          Effect.gen(function* () {
-            const now = yield* Clock.currentTimeMillis
-            const id = `prc_${crypto.randomUUID().replaceAll("-", "")}`
-            const session = yield* sessions
-              .create({
-                location: Location.Ref.make({ directory: AbsolutePath.make(input.directory) }),
-                title: input.name,
-                metadata: { [metadataKey]: { projectID: id } },
-                // Changes belong in threads, which the user can follow and stop one by one.
-                permissions: [{ action: "edit", resource: "*", effect: "deny" }],
-              })
-              .pipe(
-                Effect.mapError((error) =>
-                  context.error("invalid_directory", message(error), { directory: input.directory }),
-                ),
-              )
-            const project: Info = {
-              id,
-              name: input.name,
-              directory: session.location.directory,
-              brief: input.brief ?? "",
-              sessionID: session.id,
-              limit: DEFAULT_LIMIT,
-              createdAt: now,
-              updatedAt: now,
-            }
-            yield* putInstructions(project, session.id, CHAT).pipe(Effect.orDie)
-            yield* ctx.storage.set(projectKey(id), project)
-            yield* changed(id)
-            return { ...project, threads: [] }
-          }),
+        open: (input, context) => open(input.directory, context.error),
         update: (input, context) =>
           Effect.gen(function* () {
             const { id, ...patch } = input
@@ -405,11 +439,19 @@ export const Plugin = define({
           "form.created",
           "form.replied",
           "form.cancelled",
+          "project.updated",
         ],
       })
       .pipe(
         Stream.runForEach((event) =>
           Effect.gen(function* () {
+            // The chat and its threads are told the project's name.
+            if (event.type === "project.updated") {
+              const project = yield* readProject(event.data.id)
+              const name = event.data.name || path.basename(event.data.canonical)
+              if (project && name && project.name !== name) yield* update(project.id, { name })
+              return
+            }
             const thread = yield* threadOf(
               event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID,
             )

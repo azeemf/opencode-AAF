@@ -105,7 +105,7 @@ impl App {
         if self.settings.home_search() && !self.search.text.trim().is_empty() {
             return self.home_groups_in(self.home_search_results(selected), LIMIT);
         }
-        let mut groups = self.home_groups_in(self.home_roots(selected).collect(), self.home_list_len());
+        let mut groups = self.home_groups_in(self.home_roots(selected).filter(|ses| crate::project_chat::listed(self, &ses.id, selected.is_some())).collect(), self.home_list_len());
         if selected.is_some() {
             let (scope, _) = crate::home_search::home_search_scope(self);
             groups.more |= self.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.may_have_more(&scope);
