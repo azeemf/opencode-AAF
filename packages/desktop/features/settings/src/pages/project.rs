@@ -288,7 +288,7 @@ fn build_project_page(s: &dyn SettingsHost, p: &Pal, x: &Project, slots: Project
     rows.push(("settings-project-auto-accept-permissions", setting_op(p, "settings-project-auto-accept-permissions", t!("command.permissions.autoaccept.enable"), t!("project.settings.autoAccept.description"), slots.auto_accept)));
     rows.push(("settings-project-startup", slots.startup));
     let card = list_op(p, "settings-project-list", rows_op(s, p, 20.0, rows));
-    let body = col().w_full().gap(16.0).children(s.settings_pages().project.missing.then(|| folder_missing_op(p, &x.directory))).child(card);
+    let body = col().w_full().gap(16.0).children(s.settings_pages().project.missing.then(|| folder_missing_op(p, &x.directory))).child(card).children(s.plugin_sections_for_page(p, &format!("project:{}", x.directory)));
     page_op(p, "settings-project-page", head, body)
 }
 

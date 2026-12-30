@@ -76,8 +76,6 @@ pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: 
 pub(super) fn utility(p: &Pal, stacked: bool) -> El {
     let automations = nav_row(p, "home-automations", &crate::automations::CLOCK, t!("automations.title"))
         .on_press(|s: &mut App, tx: &mut Tx| crate::automations::open(s, tx));
-    let projects = nav_row(p, "home-project-chat", &crate::project_chat::ICON, t!("rune.projectChat.title"))
-        .on_press(|s: &mut App, tx: &mut Tx| crate::project_chat::toggle(s, tx));
     let settings = nav_row(p, "home-settings", &ic::SETTINGS_GEAR, t!("sidebar.settings")).on_press(|s: &mut App, tx: &mut Tx| {
         if !s.settings_open() {
             s.toggle_settings(tx);
@@ -93,12 +91,11 @@ pub(super) fn utility(p: &Pal, stacked: bool) -> El {
             .pr(12.0)
             .gap(4.0)
             .child(automations.w_full())
-            .child(projects.w_full())
             .child(settings.w_full())
             .child(help.w_full());
     }
     // `[&>button]:w-auto`: each as wide as its icon and label.
-    row().w_full().gap(4.0).justify_between().child(automations).child(projects).child(settings).child(help)
+    row().w_full().gap(4.0).justify_between().child(automations).child(settings).child(help)
 }
 
 /// `HomeProjectNavButton`: 28 tall, `px-1.5 gap-2`, the normal (16 pt) icon in icon-muted, the
@@ -163,6 +160,7 @@ fn project_row_inner(s: &App, p: &Pal, server: &ServerKey, proj: &model::Project
                 proj.icon.color.as_str(),
             ),
             (active, menu_open, failed, width.to_bits()),
+            crate::project_chat::badge_stamp(s, proj),
         )
             .hash(&mut h);
         h.finish()
@@ -213,7 +211,8 @@ fn project_row_inner(s: &App, p: &Pal, server: &ServerKey, proj: &model::Project
                 .focus_inset(p)
                 .hover_group()
                 .child(crate::icons::badge(s, p, Some(proj), &proj.name))
-                .child(text(proj.name.as_str()).key("label").font(HOME).color(if active { p.text } else { p.muted }).group_color(p.text).grow(1.0).shrink().truncate().align(text_left()));
+                .child(text(proj.name.as_str()).key("label").font(HOME).color(if active { p.text } else { p.muted }).group_color(p.text).grow(1.0).shrink().truncate().align(text_left()))
+                .children(crate::project_chat::badge(s, p, proj));
             let nav = if failed {
                 nav.opacity(0.6).disabled(true)
             } else {
@@ -286,6 +285,7 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
         .min_width(160.0)
         .align(Align::End)
         .gap(6.0)
+        .item(Item::new("project-chat", t!("rune.projectChat.chat")))
         .item(Item::new("new-session", t!("command.session.new")));
     menu = menu
         .item(Item::new("import", t!("command.session.import")).enabled(!s.project_state.import.importing()))
@@ -316,10 +316,11 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
             );
             return;
         }
-        if picked == Some("new-session") {
+        if matches!(picked, Some("new-session" | "project-chat")) {
             crate::servers::runtime::switch(s, &server);
         }
         crate::servers::runtime::with_server(s, &server, |s| match picked {
+            Some("project-chat") => crate::project_chat::open_chat(s, &proj.directory, tx),
             Some("new-session") => s.new_session_in(&proj.directory, tx),
             Some("import") => s.import_session(&proj.directory, tx),
             Some("history") => super::browse::history(s, &server, &proj, tx),

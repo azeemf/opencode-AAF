@@ -1,34 +1,109 @@
-//! The project chats page, and the thread list beside a project's sessions.
+//! The project's chat and threads, drawn inside the project's own pages.
 
 use opencode_i18n::t;
 use opencode_ui::focus::FocusExt as _;
 use opencode_ui::palette::{Pal, kit};
 use opencode_ui::scroller::scroller;
 use opencode_ui::widgets::button;
-use rune::{Align, Color, Direction, El, TextStyle, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextArea, TextInput};
+use rune::{Color, Direction, El, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextArea};
 use rune_theme_opencode::icons as ic;
 
-use super::{Job, Load, Pane, Project, ProjectChatHost, Status, Thread, Write};
+use super::{Change, Chat, Edit, Job, Load, ProjectChatHost, Status, Thread, Write, send, show, submit};
 
 const HEADING: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
-const TITLE: TextStyle = TextStyle::new(15.0, 560.0).lh(20.0).tracking(-0.13);
 const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 const ROW: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
 const SMALL: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 const LABEL: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.04);
 
-/// The thread list's width beside a session, and the least room the two need together.
+/// The list's width beside a session, and the least room the two need together.
 const BESIDE_W: f32 = 264.0;
 pub const BESIDE_MIN_ROOM: f32 = 960.0;
 
-/// `session`'s page with its project's threads next to it, or the page alone when `session`
-/// belongs to no project.
-pub fn beside<H: ProjectChatHost + 'static>(s: &H, p: &Pal, session: &str, page: El) -> El {
-    let Some(project) = s.project_chat().project_of(session) else { return page };
-    let chat = project.session.clone();
+/// The most threads that may work at once (`Limit` in `packages/schema/src/project-chat.ts`).
+const MAX_LIMIT: u64 = 10;
+
+/// The chat and the threads of the project `id` at `directory`, above its sessions on Home. Nothing
+/// on a server without project chats.
+pub fn home_section<H: ProjectChatHost + 'static>(s: &H, p: &Pal, id: &str, directory: &str) -> Option<El> {
+    let st = s.project_chat();
+    let chat = st.chat_of(id, directory);
+    if chat.is_none() && st.load != Load::Loaded {
+        return None;
+    }
+    let hint = match chat {
+        Some(chat) if !chat.brief.is_empty() => chat.brief.split_whitespace().collect::<Vec<_>>().join(" "),
+        _ => t!("rune.projectChat.hint").to_owned(),
+    };
+    let threads = chat.filter(|chat| !chat.threads.is_empty()).map(|chat| {
+        col().w_full().gap(4.0).child(group_heading(p, t!("rune.projectChat.threads"))).child(threads(s, p, chat, None))
+    });
+    Some(
+        col()
+            .key("project-chat-home")
+            .w_full()
+            .px(4.0)
+            .pt(4.0)
+            .pb(20.0)
+            .gap(12.0)
+            .child(chat_row(p, directory, Some(hint), false, st.opening.is_some(), |s: &mut H, directory, tx| super::open_chat(s, directory, tx)))
+            .children(threads),
+    )
+}
+
+/// How many of the project's threads need the user or are working, for its row on Home.
+pub fn badge(p: &Pal, chat: &Chat) -> Option<El> {
+    let (count, status) = match (chat.count(Status::Waiting), chat.count(Status::Working)) {
+        (0, 0) => return None,
+        (0, working) => (working, Status::Working),
+        (waiting, _) => (waiting, Status::Waiting),
+    };
+    Some(
+        row()
+            .key("project-chat-badge")
+            .label(format!("{}: {count}", status_label(status)))
+            .gap(5.0)
+            .pr(4.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(dot(p, status)))
+            .child(text(opencode_i18n::integer(count as i64)).font(SMALL).color(p.muted)),
+    )
+}
+
+/// `session`'s page with its project next to it: the chat, the threads, then the other sessions.
+pub fn beside<H: ProjectChatHost + 'static>(s: &H, p: &Pal, chat: &Chat, session: &str, page: El) -> El {
+    let directory = chat.directory.clone();
+    let sessions = s.sessions(chat).into_iter().map(|item| {
+        let id = item.id.clone();
+        list_row(p, format!("project-chat-session-{}", item.id), &item.title, item.id == session)
+            .child(text(item.title).font(ROW).color(p.text).dir(Direction::Auto).truncate().a11y_hidden())
+            .on_press(move |s: &mut H, tx: &mut Tx| s.open_session(&id, tx))
+    });
+    let new = IconButton::new(&ic::PLUS)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(t!("command.session.new"))
+        .on_press(move |s: &mut H, tx: &mut Tx| s.new_session(&directory, tx))
+        .build(&kit(p))
+        .key("project-chat-new-session")
+        .help(t!("command.session.new"));
+    let content = col()
+        .w_full()
+        .px(8.0)
+        .pb(16.0)
+        .gap(16.0)
+        .child(chat_row(p, &chat.directory, None, chat.session == session, false, |s: &mut H, directory, tx| super::open_chat(s, directory, tx)))
+        .child(col().key("project-chat-threads").w_full().gap(4.0).child(group_heading(p, t!("rune.projectChat.threads"))).child(threads(s, p, chat, Some(session))))
+        .child(
+            col()
+                .key("project-chat-sessions")
+                .w_full()
+                .child(group_heading(p, t!("rune.projectChat.sessions")).child(spacer()).child(new))
+                .children(sessions),
+        );
     let list = col()
-        .key("project-chat-threads")
+        .key("project-chat-list")
         .w(BESIDE_W)
         .h_full()
         .min_h(0.0)
@@ -40,83 +115,158 @@ pub fn beside<H: ProjectChatHost + 'static>(s: &H, p: &Pal, session: &str, page:
                 // The panel's own controls sit in this corner.
                 .pr(48.0)
                 .center_y()
-                .child(text(project.name.clone()).role("heading").level(2).font(HEADING).color(p.text).dir(Direction::Auto).truncate()),
+                .child(text(chat.name.clone()).role("heading").level(2).font(HEADING).color(p.text).dir(Direction::Auto).truncate()),
         )
-        .child(
-            col().w_full().px(8.0).child(
-                list_row(p, "project-chat-open-chat", t!("rune.projectChat.chat"), project.session == session)
-                    .child(icon(&super::ICON, 14.0).color(p.icon_muted).a11y_hidden())
-                    .child(text(t!("rune.projectChat.chat")).font(ROW).color(p.text).truncate().a11y_hidden())
-                    .on_press(move |s: &mut H, tx: &mut Tx| s.open_session(&chat, tx)),
-            ),
-        )
-        .child(scroller("project-chat-threads-scroll").build::<H>(
-            p,
-            viewport(),
-            threads::<H>(p, project, Some(session)).px(8.0).pb(16.0),
-        ));
+        .child(scroller("project-chat-list-scroll").build::<H>(p, col().w_full().grow(1.0).shrink().min_h(0.0), content));
     row()
         .key("project-chat-beside")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().key("project-chat-session").grow(1.0).shrink().min_w(0.0).h_full().child(page))
+        .child(col().key("project-chat-page").grow(1.0).shrink().min_w(0.0).h_full().child(page))
         .child(el().w(0.5).h_full().fill(p.border).a11y_hidden())
         .child(list)
 }
 
-pub fn page<H: ProjectChatHost + 'static>(s: &H, p: &Pal, panel_w: f32) -> El {
+/// The brief, the thread limit and removal, for the settings of the project `id` at `directory`.
+pub fn settings_section<H: ProjectChatHost + 'static>(s: &H, p: &Pal, id: &str, directory: &str) -> Option<El> {
     let st = s.project_chat();
-    let empty = st.projects.is_empty() && !matches!(st.pane, Pane::New { .. });
-    let body = if empty {
-        empty_state::<H>(p, &st.load)
-    } else if panel_w >= 720.0 {
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(projects::<H>(s, p).w((panel_w * 0.26).clamp(220.0, 320.0)).h_full())
-            .child(el().w(0.5).h_full().fill(p.border).a11y_hidden())
-            .child(pane(s, p))
-    } else {
-        col().w_full().grow(1.0).min_h(0.0).child(projects::<H>(s, p).w_full().h_frac(0.35)).child(rule(p)).child(pane(s, p))
+    let k = &kit(p);
+    let Some(chat) = st.chat_of(id, directory) else {
+        let directory = directory.to_owned();
+        return (st.load == Load::Loaded).then(|| {
+            section(p).child(setting(p, t!("rune.projectChat.chat"), t!("rune.projectChat.hint")).child(
+                button(t!("rune.projectChat.open"), ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(st.opening.is_some())
+                    .on_press(move |s: &mut H, tx: &mut Tx| super::open_chat(s, &directory, tx))
+                    .build(k)
+                    .key("project-chat-start"),
+            ))
+        });
     };
-    let mut header = row()
-        .key("project-chat-header")
-        .w_full()
-        .h(48.0)
-        .pl(16.0)
-        .pr(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(s.collapsed_sidebar_slot())
-        .child(text(t!("rune.projectChat.title")).role("heading").level(1).font(HEADING).color(p.text).truncate())
-        .child(spacer());
-    if s.header_window_drag() {
-        header = header.window_drag_thresholded();
-    }
-    if !empty {
-        header = header.child(
-            IconButton::new(&ic::PLUS)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .label(t!("rune.projectChat.new"))
-                .on_press(|s: &mut H, tx: &mut Tx| super::start_new(s, tx))
-                .build(&kit(p))
-                .key("project-chat-new")
-                .help(t!("rune.projectChat.new"))
-                .no_window_drag(),
-        );
-    }
-    col().key("project-chat-page").w_full().h_full().min_h(0.0).child(header).child(rule(p)).child(body)
+    let sending = st.write == Write::Sending;
+    let editing = matches!(&st.edit, Edit::Brief { id } if *id == chat.id);
+    let removing = matches!(&st.edit, Edit::Remove { id } if *id == chat.id);
+    let edit = |key: &str, label: &str, variant: ButtonVariant, to: Edit| {
+        button(label, variant)
+            .control_size(ControlSize::Small)
+            .disabled(sending)
+            .on_press(move |s: &mut H, tx: &mut Tx| show(s, to.clone(), tx))
+            .build(k)
+            .key(key.to_owned())
+    };
+    let brief = if editing {
+        col()
+            .w_full()
+            .py(12.0)
+            .gap(8.0)
+            .child(text(t!("rune.projectChat.brief")).font(HEADING).color(p.text))
+            .child(
+                TextArea::new(&st.brief)
+                    .label(t!("rune.projectChat.brief"))
+                    .placeholder(t!("rune.projectChat.brief.placeholder"))
+                    .width(None)
+                    .auto_grow(4, 12)
+                    .return_inserts_newline(true)
+                    .disabled(sending)
+                    .on_edit(|s: &mut H| &mut s.project_chat_mut().brief)
+                    .build(k)
+                    .key("project-chat-brief"),
+            )
+            .child(confirm::<H>(p, &st.write, t!("common.save"), ButtonVariant::Submit))
+    } else {
+        let line = if chat.brief.is_empty() { t!("rune.projectChat.brief.description") } else { &chat.brief };
+        setting(p, t!("rune.projectChat.brief"), line).child(edit("project-chat-edit", t!("common.edit"), ButtonVariant::Neutral, Edit::Brief { id: chat.id.clone() }))
+    };
+    let step = |key: &str, label: &str, glyph: &'static rune::Icon, to: u64| {
+        let id = chat.id.clone();
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(label)
+            .disabled(sending || !(1..=MAX_LIMIT).contains(&to))
+            .on_press(move |s: &mut H, tx: &mut Tx| send(s, Job::Update { id: id.clone(), change: Change::Limit(to) }, tx))
+            .build(k)
+            .key(key.to_owned())
+    };
+    let limit = setting(p, t!("rune.projectChat.limit"), t!("rune.projectChat.limit.description")).child(
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(step("project-chat-limit-less", t!("rune.projectChat.limit.less"), &ic::MINUS, chat.limit.saturating_sub(1)))
+            .child(text(opencode_i18n::integer(chat.limit as i64)).font(ROW).color(p.text))
+            .child(step("project-chat-limit-more", t!("rune.projectChat.limit.more"), &ic::PLUS, chat.limit + 1)),
+    );
+    let remove = if removing {
+        col()
+            .w_full()
+            .py(12.0)
+            .gap(8.0)
+            .child(text(t!("rune.projectChat.remove.confirm")).font(HEADING).color(p.text).wrap())
+            .child(text(t!("rune.projectChat.remove.description")).font(BODY).color(p.muted).wrap())
+            .child(confirm::<H>(p, &st.write, t!("common.delete"), ButtonVariant::Danger))
+    } else {
+        setting(p, t!("rune.projectChat.remove"), t!("rune.projectChat.remove.description"))
+            .child(edit("project-chat-delete", t!("common.delete"), ButtonVariant::Danger, Edit::Remove { id: chat.id.clone() }))
+    };
+    let failed = match &st.write {
+        Write::Failed(message) if !editing && !removing => Some(failure(p, message)),
+        Write::Failed(_) | Write::Idle | Write::Sending => None,
+    };
+    Some(section(p).child(brief).child(rule(p)).child(limit).children(failed).child(rule(p)).child(remove))
 }
 
-fn viewport() -> El {
-    col().w_full().grow(1.0).shrink().min_h(0.0)
+/// A card as the project settings' own list is.
+fn section(p: &Pal) -> El {
+    col().key("project-chat-settings").w_full().px(20.0).radius(8.0).fill(p.layer1).box_shadow(Pal::ring_in(p.border_muted))
+}
+
+fn setting(p: &Pal, title: &str, description: &str) -> El {
+    row().w_full().py(12.0).gap(16.0).center_y().child(
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(title.to_owned()).font(HEADING).color(p.text).wrap())
+            .child(text(description.to_owned()).font(BODY).color(p.muted).dir(Direction::Auto).wrap_anywhere()),
+    )
 }
 
 fn rule(p: &Pal) -> El {
     el().w_full().h(0.5).fill(p.border).a11y_hidden()
+}
+
+fn group_heading(p: &Pal, label: &str) -> El {
+    row().w_full().h(28.0).px(8.0).center_y().child(text(label.to_owned()).role("heading").level(3).font(LABEL).color(p.muted))
+}
+
+fn chat_row<H: ProjectChatHost + 'static>(
+    p: &Pal,
+    directory: &str,
+    hint: Option<String>,
+    selected: bool,
+    opening: bool,
+    open: fn(&mut H, &str, &mut Tx),
+) -> El {
+    let directory = directory.to_owned();
+    // Home's New session button sits at the end of this line there.
+    let end = if hint.is_some() { 136.0 } else { 8.0 };
+    let item = list_row(p, "project-chat-open", t!("rune.projectChat.chat"), selected)
+        .pr(end)
+        .child(icon(&super::ICON, 16.0).color(p.icon_muted).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .a11y_hidden()
+                .child(text(t!("rune.projectChat.chat")).font(ROW).color(p.text).truncate())
+                .children(hint.map(|line| text(line).font(SMALL).color(p.faint).dir(Direction::Auto).truncate())),
+        );
+    if opening || selected { item } else { item.on_press(move |s: &mut H, tx: &mut Tx| open(s, &directory, tx)) }
 }
 
 fn list_row(p: &Pal, key: impl Into<String>, label: &str, selected: bool) -> El {
@@ -137,123 +287,9 @@ fn list_row(p: &Pal, key: impl Into<String>, label: &str, selected: bool) -> El 
     if selected { base.fill(p.pressed) } else { base }
 }
 
-fn projects<H: ProjectChatHost + 'static>(s: &H, p: &Pal) -> El {
-    let st = s.project_chat();
-    let shown = match &st.pane {
-        Pane::New { .. } => None,
-        _ => st.shown_project().map(|project| project.id.as_str()),
-    };
-    let rows = st.projects.iter().map(|project| {
-        let id = project.id.clone();
-        list_row(p, format!("project-chat-{}", project.id), &project.name, shown == Some(project.id.as_str()))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .a11y_hidden()
-                    .child(text(project.name.clone()).font(ROW).color(p.text).dir(Direction::Auto).truncate())
-                    .child(text(tally(project)).font(SMALL).color(p.faint).truncate()),
-            )
-            .on_press(move |s: &mut H, tx: &mut Tx| super::select(s, &id, tx))
-    });
-    col().key("project-chat-projects").min_h(0.0).child(scroller("project-chat-projects-scroll").build::<H>(
-        p,
-        viewport(),
-        col().w_full().padding(8.0).gap(2.0).children(rows),
-    ))
-}
-
-/// A project's most pressing count, for its row.
-fn tally(project: &Project) -> String {
-    let waiting = project.count(Status::Waiting);
-    if waiting > 0 {
-        return t!("rune.projectChat.count.waiting", count = waiting);
-    }
-    let working = project.count(Status::Working);
-    if working > 0 {
-        return t!("rune.projectChat.count.working", count = working);
-    }
-    t!("rune.projectChat.count.threads", count = project.threads.len())
-}
-
-fn pane<H: ProjectChatHost + 'static>(s: &H, p: &Pal) -> El {
-    let st = s.project_chat();
-    let content = match &st.pane {
-        Pane::New { directory } => form(s, p, Some(directory)),
-        Pane::Edit { .. } => form(s, p, None),
-        Pane::Remove { id } => st.projects.iter().find(|project| project.id == *id).map_or_else(col, |project| remove(s, p, project)),
-        Pane::Project => st.shown_project().map_or_else(col, |project| detail(s, p, project)),
-    };
-    col().key("project-chat-pane").grow(1.0).shrink().min_w(0.0).min_h(0.0).child(scroller("project-chat-pane-scroll").build::<H>(
-        p,
-        viewport(),
-        col().w_full().items_center().child(content.w_full().max_w(720.0).px(24.0).py(24.0).gap(16.0)),
-    ))
-}
-
-fn detail<H: ProjectChatHost + 'static>(s: &H, p: &Pal, project: &Project) -> El {
-    let k = &kit(p);
-    let (chat, edit, forget) = (project.session.clone(), project.id.clone(), project.id.clone());
-    let actions = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            button(t!("rune.projectChat.openChat"), ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut H, tx: &mut Tx| s.open_session(&chat, tx))
-                .build(k)
-                .key("project-chat-open"),
-        )
-        .child(
-            button(t!("common.edit"), ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut H, tx: &mut Tx| super::start_edit(s, &edit, tx))
-                .build(k)
-                .key("project-chat-edit"),
-        )
-        .child(
-            button(t!("common.delete"), ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut H, tx: &mut Tx| {
-                    super::show(s.project_chat_mut(), Pane::Remove { id: forget.clone() });
-                    tx.instant();
-                })
-                .build(k)
-                .key("project-chat-delete"),
-        );
-    let brief = if project.brief.is_empty() { t!("rune.projectChat.brief.empty").to_owned() } else { project.brief.clone() };
-    col()
-        .key(format!("project-chat-detail-{}", project.id))
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(text(project.name.clone()).role("heading").level(2).font(TITLE).color(p.text).dir(Direction::Auto).wrap())
-                .child(text(s.tilde(&project.directory)).font(SMALL).color(p.faint).dir(Direction::Ltr).truncate_head()),
-        )
-        .child(actions)
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(text(t!("rune.projectChat.brief")).font(LABEL).color(p.muted))
-                .child(
-                    text(brief)
-                        .font(BODY)
-                        .color(if project.brief.is_empty() { p.faint } else { p.text })
-                        .dir(Direction::Auto)
-                        .w_full()
-                        .wrap_anywhere(),
-                ),
-        )
-        .child(threads::<H>(p, project, None).mx(-8.0))
-}
-
-/// The project's threads by status, the ones that need the user first.
-fn threads_group<H: ProjectChatHost + 'static>(p: &Pal, project: &Project, status: Status, session: Option<&str>) -> Option<El> {
-    let rows: Vec<&Thread> = project.threads.iter().rev().filter(|thread| thread.status == status).collect();
+/// The chat's threads by status, the ones that need the user first.
+fn threads_group<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, shown: &[&Thread], status: Status, session: Option<&str>) -> Option<El> {
+    let rows: Vec<&Thread> = shown.iter().rev().copied().filter(|thread| thread.status == status).collect();
     if rows.is_empty() {
         return None;
     }
@@ -271,19 +307,48 @@ fn threads_group<H: ProjectChatHost + 'static>(p: &Pal, project: &Project, statu
             .key(format!("project-chat-group-{status:?}"))
             .w_full()
             .child(heading)
-            .children(rows.into_iter().map(|thread| thread_row::<H>(p, project, thread, session))),
+            .children(rows.into_iter().map(|thread| thread_row::<H>(p, chat, thread, session))),
     )
 }
 
-fn threads<H: ProjectChatHost + 'static>(p: &Pal, project: &Project, session: Option<&str>) -> El {
-    let list = col().w_full().gap(8.0).pt(8.0);
-    if project.threads.is_empty() {
-        return list.child(text(t!("rune.projectChat.threads.empty")).font(BODY).color(p.faint).px(8.0).wrap());
+/// Finished threads past the newest few stay folded until asked for.
+const FINISHED: usize = 4;
+
+fn threads<H: ProjectChatHost + 'static>(s: &H, p: &Pal, chat: &Chat, session: Option<&str>) -> El {
+    let list = col().w_full().gap(8.0);
+    if chat.threads.is_empty() {
+        return list.child(text(t!("rune.projectChat.threads.empty")).font(SMALL).color(p.faint).px(8.0).wrap());
     }
-    list.children(Status::ALL.into_iter().filter_map(|status| threads_group::<H>(p, project, status, session)))
+    let finished = |thread: &&Thread| matches!(thread.status, Status::Done | Status::Stopped);
+    let total = chat.threads.iter().filter(finished).count();
+    let all = s.project_chat().all_threads;
+    // The threads are oldest first. The open one always shows.
+    let mut skip = if all { 0 } else { total.saturating_sub(FINISHED) };
+    let shown: Vec<&Thread> = chat
+        .threads
+        .iter()
+        .filter(|thread| {
+            let hide = skip > 0 && finished(thread);
+            if hide {
+                skip -= 1;
+            }
+            !hide || (session.is_some() && thread.session.as_deref() == session)
+        })
+        .collect();
+    let more = (total > FINISHED).then(|| {
+        let label = if all { t!("rune.projectChat.threads.fewer").to_owned() } else { t!("rune.projectChat.threads.all", count = chat.threads.len()) };
+        list_row(p, "project-chat-more", &label, false)
+            .child(text(label.clone()).font(SMALL).color(p.muted).a11y_hidden())
+            .on_press(|s: &mut H, tx: &mut Tx| {
+                let st = s.project_chat_mut();
+                st.all_threads = !st.all_threads;
+                tx.instant();
+            })
+    });
+    list.children(Status::ALL.into_iter().filter_map(|status| threads_group::<H>(p, chat, &shown, status, session))).children(more)
 }
 
-fn thread_row<H: ProjectChatHost + 'static>(p: &Pal, project: &Project, thread: &Thread, session: Option<&str>) -> El {
+fn thread_row<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, thread: &Thread, session: Option<&str>) -> El {
     let selected = session.is_some() && thread.session.as_deref() == session;
     let mut copy = col().grow(1.0).shrink().min_w(0.0).gap(2.0).a11y_hidden().child(
         text(thread.title.clone()).font(ROW).color(p.text).dir(Direction::Auto).truncate(),
@@ -294,7 +359,7 @@ fn thread_row<H: ProjectChatHost + 'static>(p: &Pal, project: &Project, thread: 
     }
     let mut item = list_row(p, format!("project-chat-thread-{}", thread.id), &thread.title, selected).hover_group().child(copy);
     if thread.status.is_open() {
-        let (id, stop) = (project.id.clone(), thread.id.clone());
+        let (id, stop) = (chat.id.clone(), thread.id.clone());
         item = item.child(
             IconButton::new(&ic::STOP)
                 .variant(IconButtonVariant::GhostMuted)
@@ -334,92 +399,11 @@ fn dot(p: &Pal, status: Status) -> Color {
     }
 }
 
-/// The form for a new project, which also picks its folder, or for an existing one's name and brief.
-fn form<H: ProjectChatHost + 'static>(s: &H, p: &Pal, directory: Option<&String>) -> El {
-    let st = s.project_chat();
-    let k = &kit(p);
-    let sending = st.write == Write::Sending;
-    let mut form = col()
-        .key("project-chat-form")
-        .child(
-            text(if directory.is_some() { t!("rune.projectChat.new") } else { t!("rune.projectChat.edit") })
-                .role("heading")
-                .level(2)
-                .font(TITLE)
-                .color(p.text),
-        )
-        .child(field(
-            p,
-            t!("rune.projectChat.name"),
-            TextInput::new(&st.name)
-                .label(t!("rune.projectChat.name"))
-                .width(None)
-                .disabled(sending)
-                .on_edit(|s: &mut H| &mut s.project_chat_mut().name)
-                .on_submit(|s: &mut H, tx: &mut Tx| super::submit(s, tx))
-                .build(k)
-                .key("project-chat-name"),
-        ));
-    if let Some(directory) = directory {
-        let folders = s.folders().into_iter().enumerate().map(|(index, folder)| {
-            let shown = s.tilde(&folder);
-            let selected = folder == *directory;
-            let mark = icon(&ic::CHECK, 14.0).color(if selected { p.icon } else { Color::TRANSPARENT }).a11y_hidden();
-            list_row(p, format!("project-chat-folder-{index}"), &shown, selected)
-                .child(text(shown).font(ROW).color(p.text).dir(Direction::Ltr).truncate_head().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-                .child(mark)
-                .on_press(move |s: &mut H, tx: &mut Tx| {
-                    if let Pane::New { directory } = &mut s.project_chat_mut().pane {
-                        directory.clone_from(&folder);
-                    }
-                    tx.instant();
-                })
-        });
-        form = form.child(field(p, t!("rune.projectChat.folder"), col().w_full().gap(2.0).children(folders)));
-    }
-    form.child(field(
-        p,
-        t!("rune.projectChat.brief"),
-        TextArea::new(&st.brief)
-            .label(t!("rune.projectChat.brief"))
-            .placeholder(t!("rune.projectChat.brief.placeholder"))
-            .width(None)
-            .auto_grow(4, 12)
-            .return_inserts_newline(true)
-            .disabled(sending)
-            .on_edit(|s: &mut H| &mut s.project_chat_mut().brief)
-            .build(k)
-            .key("project-chat-brief"),
-    ))
-    .child(confirm::<H>(
-        p,
-        &st.write,
-        if directory.is_some() { t!("rune.projectChat.create") } else { t!("common.save") },
-        ButtonVariant::Submit,
-        st.name.text.trim().is_empty(),
-    ))
+fn failure(p: &Pal, message: &str) -> El {
+    text(message.to_owned()).role("alert").font(BODY).color(p.danger).w_full().wrap_anywhere()
 }
 
-fn remove<H: ProjectChatHost + 'static>(s: &H, p: &Pal, project: &Project) -> El {
-    col()
-        .key("project-chat-remove")
-        .child(
-            text(t!("rune.projectChat.remove.title", name = project.name.as_str()))
-                .role("heading")
-                .level(2)
-                .font(TITLE)
-                .color(p.text)
-                .wrap(),
-        )
-        .child(text(t!("rune.projectChat.remove.description")).font(BODY).color(p.muted).wrap())
-        .child(confirm::<H>(p, &s.project_chat().write, t!("common.delete"), ButtonVariant::Danger, false))
-}
-
-fn field(p: &Pal, label: &str, input: El) -> El {
-    col().w_full().gap(6.0).child(text(label.to_owned()).font(LABEL).color(p.muted)).child(input)
-}
-
-fn confirm<H: ProjectChatHost + 'static>(p: &Pal, write: &Write, label: &str, variant: ButtonVariant, disabled: bool) -> El {
+fn confirm<H: ProjectChatHost + 'static>(p: &Pal, write: &Write, label: &str, variant: ButtonVariant) -> El {
     let k = &kit(p);
     let sending = *write == Write::Sending;
     let buttons = row()
@@ -428,8 +412,8 @@ fn confirm<H: ProjectChatHost + 'static>(p: &Pal, write: &Write, label: &str, va
         .child(
             button(label, if sending { ButtonVariant::Loading } else { variant })
                 .control_size(ControlSize::Small)
-                .disabled(disabled || sending)
-                .on_press(|s: &mut H, tx: &mut Tx| super::submit(s, tx))
+                .disabled(sending)
+                .on_press(|s: &mut H, tx: &mut Tx| submit(s, tx))
                 .build(k)
                 .key("project-chat-confirm"),
         )
@@ -437,42 +421,13 @@ fn confirm<H: ProjectChatHost + 'static>(p: &Pal, write: &Write, label: &str, va
             button(t!("common.cancel"), ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(sending)
-                .on_press(|s: &mut H, tx: &mut Tx| super::cancel(s, tx))
+                .on_press(|s: &mut H, tx: &mut Tx| show(s, Edit::Closed, tx))
                 .build(k)
                 .key("project-chat-cancel"),
         );
     let line = match write {
-        Write::Failed(message) => Some(text(message.clone()).role("alert").font(BODY).color(p.danger).w_full().wrap_anywhere()),
+        Write::Failed(message) => Some(failure(p, message)),
         Write::Idle | Write::Sending => None,
     };
     col().w_full().gap(8.0).children(line).child(buttons)
-}
-
-fn empty_state<H: ProjectChatHost + 'static>(p: &Pal, load: &Load) -> El {
-    let (heading, description) = match load {
-        Load::Idle | Load::Reading | Load::Retrying { .. } | Load::ReadingStale => (t!("common.loading"), None),
-        Load::Loaded => (t!("rune.projectChat.empty.title"), Some(t!("rune.projectChat.empty.description").to_owned())),
-        Load::Failed { message, .. } => (t!("rune.projectChat.failed"), Some(message.clone())),
-        Load::Unsupported => (t!("rune.projectChat.unsupported"), None),
-    };
-    let mut inner = col()
-        .w_full()
-        .max_w(420.0)
-        .px(24.0)
-        .gap(8.0)
-        .items_center()
-        .child(icon(&super::ICON, 16.0).color(p.icon_muted).a11y_hidden())
-        .child(text(heading).role("heading").level(2).font(TITLE).color(p.text).align(Align::Center).wrap())
-        .children(description.map(|line| text(line).font(BODY).color(p.muted).align(Align::Center).wrap()));
-    if *load == Load::Loaded {
-        inner = inner.child(
-            button(t!("rune.projectChat.new"), ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .icon(&ic::PLUS)
-                .on_press(|s: &mut H, tx: &mut Tx| super::start_new(s, tx))
-                .build(&kit(p))
-                .key("project-chat-empty-new"),
-        );
-    }
-    col().key("project-chat-empty").w_full().grow(1.0).min_h(0.0).center().child(inner)
 }

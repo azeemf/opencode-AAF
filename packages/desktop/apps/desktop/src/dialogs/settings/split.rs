@@ -299,6 +299,9 @@ fn plugin_page_view_impl(s: &App, p: &Pal, id: &str) -> Option<(String, String, 
 
 fn plugin_sections_for_page_impl(s: &App, p: &Pal, page_id: &str) -> Vec<El> {
     let mut sections = crate::plugin_host::settings_pages(s, p, page_id);
+    if let Some(directory) = page_id.strip_prefix("project:") {
+        sections.extend(crate::project_chat::settings_section(s, p, directory));
+    }
     if page_id == "general" {
         updater_fallback::maybe_push(s, p, &mut sections);
     }

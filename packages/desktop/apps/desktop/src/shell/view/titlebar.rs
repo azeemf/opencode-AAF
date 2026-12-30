@@ -149,8 +149,7 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
     // `-me-0.5`: the first tab's avatar 10 from Search, past the row's gap and the tab's own inset (#63108).
     let settings_open = s.settings_open();
     let route = rune::Tracked::untracked(&s.route);
-    let projects_open = crate::project_chat::shown(s);
-    let home_open = *route == Route::Home && *s.gestures.home_open && !settings_open && !projects_open;
+    let home_open = *route == Route::Home && *s.gestures.home_open && !settings_open;
     let auto_open = *route == Route::Automations && !settings_open;
     let nav_ver = (
         (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
@@ -158,7 +157,6 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
         crate::keymap::overrides::version(),
         home_open,
         auto_open,
-        projects_open,
         s.search_label(),
     );
     let nav = rune::memo("titlebar-nav", nav_ver, || {
@@ -170,7 +168,6 @@ pub(super) fn titlebar(s: &App, p: &Pal, cx: &mut Cx<App>) -> Option<El> {
             .child(home_button(p, home_open))
             .child(search_button(p, s.search_label()))
             .child(automations_button(p, auto_open))
-            .child(project_chat_button(p, projects_open))
     });
     let pinned_bar = super::sidebar::pinned_area::horizontal(s, p);
     let (visible_indices, sections) = crate::shell::navigation::tabs::horizontal_strip_indices(s);
@@ -238,12 +235,6 @@ fn automations_button(p: &Pal, open: bool) -> El {
         .help(t!("automations.title"))
         .matched(NAV_AUTOMATIONS).matched_crop().motion(GLIDE)
         .on_press(|s: &mut App, tx: &mut Tx| crate::automations::toggle(s, tx))
-}
-
-fn project_chat_button(p: &Pal, open: bool) -> El {
-    nav_button(p, "project-chat", t!("rune.projectChat.title"), &crate::project_chat::ICON, open)
-        .help(t!("rune.projectChat.title"))
-        .on_press(|s: &mut App, tx: &mut Tx| crate::project_chat::toggle(s, tx))
 }
 
 fn home_button(p: &Pal, open: bool) -> El {
