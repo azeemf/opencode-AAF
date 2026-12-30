@@ -30,6 +30,7 @@ members = [
     "features/panels",
     "features/plugin-boot",
     "features/plugin-dormancy",
+    "features/project-chat",
     "features/projects",
     "features/restore",
     "features/review",

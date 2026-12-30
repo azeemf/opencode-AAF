@@ -122,6 +122,7 @@ import { ForkNoticePlugin } from "./fork-notice.js"
 import { HomeMemoryPlugin } from "./home-memory.js"
 import { PlanPlugin } from "./plan.js"
 import { GoalPlugin } from "./goal.js"
+import { ProjectChatPlugin } from "./project-chat.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
 import { ProviderPlugins } from "./provider.js"
@@ -169,6 +170,7 @@ const nodes = [
   Formatter.node,
   Generate.node,
   GoalPlugin.locksNode,
+  ProjectChatPlugin.locksNode,
   LocationWatcherPolicy.node,
   FileSystem.node,
   FSUtil.node,
@@ -267,6 +269,7 @@ const pre = [
   MachineTools.Plugin,
   CrossSessionTools.Plugin,
   SessionInterruptTool.Plugin,
+  ProjectChatPlugin.Plugin,
   SessionSearchTools.Plugin,
   ShellTool.Plugin,
   SkillTool.Plugin,

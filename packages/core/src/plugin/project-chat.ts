@@ -1,0 +1,673 @@
+export * as ProjectChatPlugin from "./project-chat.js"
+
+import { ToolFailure } from "@opencode/ai/effect"
+import { define } from "@opencode/plugin/effect/plugin"
+import { ProjectChat } from "@opencode/schema/project-chat"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { FSUtil } from "@opencode/util/fs-util"
+import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Clock, Context, Effect, Layer, Option, Schema, Stream } from "effect"
+import path from "path"
+import { KeyedMutex } from "../effect/keyed-mutex.js"
+import { Environment } from "../environment/index.js"
+import { Job } from "../job.js"
+import { KV } from "../kv.js"
+import { Location } from "../location.js"
+import { Session } from "../session.js"
+import { SessionMessage } from "../session/message.js"
+import { originKey } from "../tool/plugin/cross-session.js"
+import { toolFailure } from "../tool/runtime.js"
+import CHAT from "./project-chat/chat.txt"
+import THREAD from "./project-chat/thread.txt"
+
+const DEFAULT_LIMIT = 3
+const REPORT_LIMIT = 6_000
+const SUMMARY_LIMIT = 400
+const metadataKey = "projectChat"
+const TOOLS = ["thread_start", "thread_list", "thread_read", "thread_message", "thread_stop", "project_brief"]
+
+// Created on first use: Workers forbid random values while a module loads.
+let processBoot: string | undefined
+const boot = () => (processBoot ??= crypto.randomUUID())
+
+// Threads run in worktrees, which are Locations with their own plugin instances, so a project's lock is shared per host.
+export class Locks extends Context.Service<Locks, KeyedMutex.KeyedMutex<string>>()(
+  "@opencode/ProjectChatPlugin.Locks",
+) {}
+
+export const locksNode = makeGlobalNode({
+  service: Locks,
+  layer: Layer.effect(Locks, KeyedMutex.make<string>()),
+  deps: [],
+})
+
+type Info = ProjectChat.Project
+type Thread = ProjectChat.Thread
+
+const decodeProject = Schema.decodeUnknownOption(ProjectChat.Project)
+const decodeThread = Schema.decodeUnknownOption(ProjectChat.Thread)
+// A chat has no threadID.
+const decodeLink = Schema.decodeUnknownOption(
+  Schema.Struct({
+    [metadataKey]: Schema.Struct({ projectID: Schema.String, threadID: Schema.optionalKey(Schema.String) }),
+  }),
+)
+const link = (session: { readonly metadata?: unknown }) =>
+  Option.getOrUndefined(decodeLink(session.metadata))?.[metadataKey]
+
+const NonEmpty = Schema.String.check(Schema.isMinLength(1))
+const ThreadID = NonEmpty.annotate({ description: "The thread's id, as thread_start and thread_list give it." })
+
+export const Plugin = define({
+  id: "opencode.project-chat",
+  effect: Effect.fn("ProjectChatPlugin")(function* (ctx) {
+    // Threads live in other directories of the server's own filesystem.
+    if (!(yield* Environment.Service).local) return
+    const sessions = yield* Session.Service
+    const jobs = yield* Job.Service
+    const locks = yield* Locks
+
+    const projectKey = (id: string) => `project:${id}`
+    const threadKey = (projectID: string, id: string) => `thread:${projectID}:${id}`
+
+    const readProject = (id: string) =>
+      ctx.storage.get(projectKey(id)).pipe(Effect.map((value) => Option.getOrUndefined(decodeProject(value))))
+    const readThread = (projectID: string, id: string) =>
+      ctx.storage.get(threadKey(projectID, id)).pipe(Effect.map((value) => Option.getOrUndefined(decodeThread(value))))
+    const readThreads = Effect.fn("ProjectChatPlugin.readThreads")(function* (projectID: string) {
+      const entries = yield* KV.scanAll(ctx.storage, threadKey(projectID, ""), 100)
+      return entries
+        .flatMap((entry) => Option.toArray(decodeThread(entry.value)))
+        .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    })
+
+    // A thread this process never ran, and which is not running, was cut off when an earlier process ended. A server
+    // that resumes its sessions starts it again, so this is only how it reads until then.
+    const current = (thread: Thread, active: ReadonlySet<string>): Thread =>
+      (thread.status === "working" || thread.status === "waiting") &&
+      thread.boot !== boot() &&
+      !(thread.sessionID && active.has(thread.sessionID))
+        ? { ...thread, status: "stopped", summary: "The server restarted while this thread was working." }
+        : thread
+
+    const threadsOf = Effect.fn("ProjectChatPlugin.threadsOf")(function* (projectID: string) {
+      const active = yield* sessions.active
+      return (yield* readThreads(projectID)).map((thread) => current(thread, active))
+    })
+
+    const overview = Effect.fn("ProjectChatPlugin.overview")(function* (project: Info) {
+      return { ...project, threads: yield* threadsOf(project.id) }
+    })
+
+    const changed = (id: string): Effect.Effect<void> =>
+      Effect.suspend(() => rpc.events.emit("changed", { id })).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("failed to publish a project chat change", { id, cause })),
+      )
+
+    const writeThread = Effect.fn("ProjectChatPlugin.writeThread")(function* (thread: Thread) {
+      const next = { ...thread, updatedAt: yield* Clock.currentTimeMillis }
+      yield* ctx.storage.set(threadKey(thread.projectID, thread.id), next)
+      yield* changed(thread.projectID)
+      return next
+    })
+
+    const putInstructions = (project: Info, sessionID: string, role: string) =>
+      Effect.gen(function* () {
+        const id = Session.ID.make(sessionID)
+        yield* ctx.session.instructions.entry.put({ sessionID: id, key: "project-chat", value: role })
+        yield* ctx.session.instructions.entry.put({
+          sessionID: id,
+          key: "project-brief",
+          value: `Project: ${project.name}\n\nProject brief:\n${project.brief || "(empty)"}`,
+        })
+      })
+
+    const lastAnswer = Effect.fn("ProjectChatPlugin.lastAnswer")(function* (sessionID: Session.ID) {
+      const messages = yield* sessions.messages({ sessionID, order: "desc", limit: 20 })
+      const message = messages.find((message) => message.type === "assistant")
+      if (message?.type !== "assistant") return { id: messages[0]?.id, text: "" }
+      const text = message.content
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n")
+        .trim()
+      return { id: message.id, text }
+    })
+
+    // The message ID comes from the answer it reports, and a repeated ID returns the message already in the chat, so
+    // a second report of the same answer changes nothing.
+    const report = Effect.fn("ProjectChatPlugin.report")(function* (
+      project: Info,
+      thread: Thread,
+      answer: { readonly id: string; readonly text: string },
+    ) {
+      yield* ctx.session
+        .synthetic({
+          sessionID: Session.ID.make(project.sessionID),
+          id: SessionMessage.ID.make(`msg_${answer.id.replace(/^msg_/, "")}_${thread.status}`),
+          text: `<thread-report id="${thread.id}" status="${thread.status}" title="${escape(thread.title)}"${thread.directory ? ` directory="${escape(thread.directory)}"` : ""}>\n${escape(clip(answer.text, REPORT_LIMIT)) || "(no message)"}\n</thread-report>`,
+          description: `${thread.title}: ${thread.status}`,
+          metadata: { source: "project-chat", threadID: thread.id, sessionID: thread.sessionID },
+          // The user stopped it, so the chat learns of it on its next turn instead of starting one.
+          ...(thread.status === "stopped" ? { resume: false } : {}),
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("failed to report a thread to its project chat", { threadID: thread.id, cause }),
+          ),
+        )
+    })
+
+    const launch = Effect.fn("ProjectChatPlugin.launch")(function* (project: Info, thread: Thread) {
+      const chat = yield* sessions.get(Session.ID.make(project.sessionID))
+      // Only folders under version control have worktrees listed. The project may be a folder inside one.
+      const root = thread.worktree
+        ? (yield* ctx.worktree.list({ projectID: chat.projectID }))
+            .map((entry) => entry.directory)
+            .filter((directory) => FSUtil.contains(directory, project.directory))
+            .toSorted((a, b) => b.length - a.length)[0]
+        : undefined
+      const directory = root
+        ? AbsolutePath.make(
+            path.join(
+              (yield* ctx.worktree.create({ projectID: chat.projectID, from: root, name: slug(thread.title) }))
+                .directory,
+              path.relative(root, project.directory),
+            ),
+          )
+        : AbsolutePath.make(project.directory)
+      const session = yield* sessions.create({
+        location: Location.Ref.make({ directory }),
+        title: thread.title,
+        ...(chat.model === undefined ? {} : { model: chat.model }),
+        metadata: { [metadataKey]: { projectID: project.id, threadID: thread.id } },
+      })
+      yield* putInstructions(project, session.id, THREAD)
+      const working = yield* writeThread({
+        ...thread,
+        status: "working",
+        worktree: root !== undefined,
+        sessionID: session.id,
+        directory,
+        boot: boot(),
+      })
+      yield* ctx.session.prompt({
+        sessionID: session.id,
+        text: thread.prompt,
+        metadata: { [originKey]: { sessionID: project.sessionID } },
+      })
+      return working
+    })
+
+    const attempt = (project: Info, thread: Thread) =>
+      launch(project, thread).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            // A failure after the session was created keeps the session it got.
+            const stored = (yield* readThread(project.id, thread.id)) ?? thread
+            return yield* writeThread({ ...stored, status: "failed", summary: `Could not start: ${message(error)}` })
+          }),
+        ),
+      )
+
+    // Starts queued threads while there is room. Callers hold the project's lock.
+    const pump = Effect.fn("ProjectChatPlugin.pump")(function* (project: Info) {
+      while (true) {
+        const threads = yield* threadsOf(project.id)
+        const running = threads.filter((thread) => thread.status === "working" || thread.status === "waiting").length
+        const next = threads.find((thread) => thread.status === "queued")
+        if (!next || running >= project.limit) return
+        const started = yield* attempt(project, next)
+        if (started.status === "failed")
+          yield* report(project, started, { id: `${started.id}_start`, text: started.summary ?? "" })
+      }
+    })
+
+    // `update` returns undefined to leave the thread as it is.
+    const settle = Effect.fn("ProjectChatPlugin.settle")(
+      function* (
+        projectID: string,
+        threadID: string,
+        update: (thread: Thread) => Partial<Thread> | undefined,
+        answer?: { readonly id: string; readonly text: string },
+      ) {
+        const project = yield* readProject(projectID)
+        const thread = yield* readThread(projectID, threadID)
+        if (!project || !thread) return
+        const patch = update(thread)
+        if (!patch) return
+        const next = yield* writeThread({ ...thread, ...patch })
+        if (answer) yield* report(project, next, answer)
+        yield* pump(project)
+      },
+      (effect, projectID) => locks.withLock(projectID)(effect),
+    )
+
+    // Background work is stopped on both sides of the interrupt, as in the interrupt tool.
+    const interrupt = (sessionID: Session.ID): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        yield* jobs.cancelSession(sessionID)
+        yield* sessions.interrupt(sessionID)
+        yield* jobs.cancelSession(sessionID)
+        const children = yield* sessions.list({ parentID: sessionID, limit: 1000 }).pipe(Effect.orDie)
+        yield* Effect.forEach(children.data, (child) => interrupt(child.id), { discard: true })
+      })
+
+    // Marked before the interrupt, so the interruption is not reported back to whoever asked for it.
+    const stop = Effect.fn("ProjectChatPlugin.stop")(function* (thread: Thread) {
+      if (thread.status !== "queued" && thread.status !== "working" && thread.status !== "waiting") return
+      yield* settle(thread.projectID, thread.id, () => ({ status: "stopped", summary: "Stopped." }))
+      if (thread.sessionID) yield* interrupt(Session.ID.make(thread.sessionID))
+    })
+
+    const update = Effect.fn("ProjectChatPlugin.update")(
+      function* (id: string, patch: Partial<Pick<Info, "name" | "brief" | "limit">>) {
+        const project = yield* readProject(id)
+        if (!project) return
+        const next = { ...project, ...patch, updatedAt: yield* Clock.currentTimeMillis }
+        yield* ctx.storage.set(projectKey(id), next)
+        yield* changed(id)
+        if (next.name !== project.name)
+          yield* sessions.rename({ sessionID: Session.ID.make(next.sessionID), title: next.name }).pipe(Effect.ignore)
+        if (next.name !== project.name || next.brief !== project.brief) {
+          yield* putInstructions(next, next.sessionID, CHAT).pipe(Effect.ignore)
+          yield* Effect.forEach(
+            yield* readThreads(id),
+            (thread) =>
+              thread.sessionID ? putInstructions(next, thread.sessionID, THREAD).pipe(Effect.ignore) : Effect.void,
+            { discard: true },
+          )
+        }
+        yield* pump(next)
+        return next
+      },
+      (effect, id) => locks.withLock(id)(effect),
+    )
+
+    const rpc = yield* ctx.rpc
+      .register(ProjectChat.Definition, {
+        list: () =>
+          Effect.gen(function* () {
+            const entries = yield* KV.scanAll(ctx.storage, projectKey(""), 100)
+            const projects = entries.flatMap((entry) => Option.toArray(decodeProject(entry.value)))
+            return yield* Effect.forEach(
+              projects.toSorted((a, b) => b.createdAt - a.createdAt),
+              overview,
+            )
+          }),
+        create: (input, context) =>
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis
+            const id = `prc_${crypto.randomUUID().replaceAll("-", "")}`
+            const session = yield* sessions
+              .create({
+                location: Location.Ref.make({ directory: AbsolutePath.make(input.directory) }),
+                title: input.name,
+                metadata: { [metadataKey]: { projectID: id } },
+                // Changes belong in threads, which the user can follow and stop one by one.
+                permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+              })
+              .pipe(
+                Effect.mapError((error) =>
+                  context.error("invalid_directory", message(error), { directory: input.directory }),
+                ),
+              )
+            const project: Info = {
+              id,
+              name: input.name,
+              directory: session.location.directory,
+              brief: input.brief ?? "",
+              sessionID: session.id,
+              limit: DEFAULT_LIMIT,
+              createdAt: now,
+              updatedAt: now,
+            }
+            yield* putInstructions(project, session.id, CHAT).pipe(Effect.orDie)
+            yield* ctx.storage.set(projectKey(id), project)
+            yield* changed(id)
+            return { ...project, threads: [] }
+          }),
+        update: (input, context) =>
+          Effect.gen(function* () {
+            const { id, ...patch } = input
+            const project = yield* update(id, patch)
+            if (!project) return yield* Effect.fail(context.error("not_found", "Project not found", { id }))
+            return yield* overview(project)
+          }),
+        remove: (input, context) =>
+          Effect.gen(function* () {
+            if (!(yield* readProject(input.id)))
+              return yield* Effect.fail(context.error("not_found", "Project not found", { id: input.id }))
+            const threads = yield* locks.withLock(input.id)(
+              Effect.gen(function* () {
+                const threads = yield* readThreads(input.id)
+                yield* ctx.storage.remove(projectKey(input.id))
+                yield* Effect.forEach(threads, (thread) => ctx.storage.remove(threadKey(input.id, thread.id)), {
+                  discard: true,
+                })
+                return threads
+              }),
+            )
+            yield* changed(input.id)
+            yield* Effect.forEach(
+              threads,
+              (thread) =>
+                thread.sessionID && (thread.status === "working" || thread.status === "waiting")
+                  ? interrupt(Session.ID.make(thread.sessionID))
+                  : Effect.void,
+              { discard: true },
+            )
+            return {}
+          }),
+        stop: (input, context) =>
+          Effect.gen(function* () {
+            const project = yield* readProject(input.id)
+            const thread = yield* readThread(input.id, input.threadID)
+            if (!project || !thread)
+              return yield* Effect.fail(context.error("not_found", "Thread not found", { id: input.threadID }))
+            yield* stop(thread)
+            return yield* overview(project)
+          }),
+      })
+      .pipe(Effect.orDie)
+
+    // The thread a session belongs to, or the thread above it for a subagent. Only for threads of this Location, so
+    // each event has one instance to handle it.
+    const threadOf = Effect.fn("ProjectChatPlugin.threadOf")(function* (sessionID: string) {
+      let session = yield* sessions.get(Session.ID.make(sessionID))
+      const own = session.parentID === undefined
+      while (session.parentID) session = yield* sessions.get(session.parentID)
+      if (session.location.directory !== ctx.location.directory) return
+      const found = link(session)
+      if (!found?.threadID) return
+      return { projectID: found.projectID, threadID: found.threadID, sessionID: session.id, own }
+    })
+
+    // What a thread left running when it last went quiet. Its own subagents and jobs wake it, so it has not finished.
+    // A shell may be a server that never ends, so it does not hold the report back.
+    const unfinished = new Set<string>()
+    yield* ctx.session.hook("experimental.idle", (event) =>
+      Effect.sync(() => {
+        const waits = event.background.some((work) => work.kind !== "shell" && work.sessionID === event.sessionID)
+        if (waits) unfinished.add(event.sessionID)
+        else unfinished.delete(event.sessionID)
+      }),
+    )
+
+    yield* ctx.event
+      .subscribe({
+        types: [
+          "session.execution.started",
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "session.execution.interrupted",
+          "permission.asked",
+          "permission.replied",
+          "form.created",
+          "form.replied",
+          "form.cancelled",
+        ],
+      })
+      .pipe(
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            const thread = yield* threadOf(
+              event.type === "form.created" ? event.data.form.sessionID : event.data.sessionID,
+            )
+            if (!thread) return
+            const set = (
+              change: (thread: Thread) => Partial<Thread> | undefined,
+              answer?: { readonly id: string; readonly text: string },
+            ) => settle(thread.projectID, thread.threadID, change, answer)
+
+            if (event.type === "permission.asked" || event.type === "form.created")
+              return yield* set((item) => (item.status === "working" ? { status: "waiting" } : undefined))
+            if (event.type === "permission.replied" || event.type === "form.replied" || event.type === "form.cancelled")
+              return yield* set((item) => (item.status === "waiting" ? { status: "working" } : undefined))
+            // A subagent's own runs end inside the thread's work.
+            if (!thread.own) return
+            if (event.type === "session.execution.started")
+              return yield* set((item) =>
+                item.status === "working" && item.boot === boot() ? undefined : { status: "working", boot: boot() },
+              )
+            const answer = yield* lastAnswer(thread.sessionID)
+            const id = answer.id ?? event.id
+            if (event.type === "session.execution.succeeded") {
+              if (unfinished.has(thread.sessionID)) return
+              return yield* set(() => ({ status: "done", summary: clip(answer.text, SUMMARY_LIMIT) }), {
+                id,
+                text: answer.text,
+              })
+            }
+            if (event.type === "session.execution.failed")
+              return yield* set(() => ({ status: "failed", summary: event.data.error.message }), {
+                id: event.id,
+                text: `The thread failed: ${event.data.error.message}\n\nIts last message:\n${answer.text}`,
+              })
+            // A shutdown leaves the thread to the next process, and a superseded run has another behind it.
+            if (event.data.reason === "shutdown" || event.data.reason === "superseded") return
+            const stopped = yield* readThread(thread.projectID, thread.threadID)
+            if (stopped?.status === "stopped") return
+            yield* set(() => ({ status: "stopped", summary: "Stopped." }), {
+              id: event.id,
+              text: `The thread was stopped before it finished.\n\nIts last message:\n${answer.text}`,
+            })
+          }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to follow a project thread", { cause }))),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+    const chatProject = Effect.fn("ProjectChatPlugin.chatProject")(function* (sessionID: Session.ID) {
+      const found = link(yield* sessions.get(sessionID))
+      const project = found && !found.threadID ? yield* readProject(found.projectID) : undefined
+      // A fork of the chat carries its metadata, but the project has one chat.
+      return project?.sessionID === sessionID ? project : undefined
+    })
+    const requireProject = (sessionID: Session.ID) =>
+      chatProject(sessionID).pipe(
+        Effect.flatMap((project) =>
+          project
+            ? Effect.succeed(project)
+            : Effect.fail(new ToolFailure({ message: "This session is not a project's chat." })),
+        ),
+      )
+    const requireThread = Effect.fn("ProjectChatPlugin.requireThread")(function* (project: Info, id: string) {
+      const thread = (yield* threadsOf(project.id)).find((thread) => thread.id === id)
+      if (thread) return thread
+      return yield* new ToolFailure({ message: `No thread ${id}. Use thread_list to see this project's threads.` })
+    })
+
+    yield* ctx.session.hook("context", (event) =>
+      Effect.gen(function* () {
+        if (!TOOLS.some((name) => name in event.tools)) return
+        const project = yield* chatProject(event.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+        if (project) return
+        for (const name of TOOLS) delete event.tools[name]
+      }),
+    )
+
+    yield* ctx.tool
+      .transform((editor) => {
+        editor.add({
+          name: "thread_start",
+          description:
+            "Start a thread: a separate agent session that works on one piece of this project in the background and reports back here. When the project's thread limit is reached, the thread waits in a queue and starts by itself.",
+          input: Schema.Struct({
+            title: NonEmpty.annotate({ description: "Three to six words that name the work." }),
+            prompt: NonEmpty.annotate({
+              description: "Everything the thread needs. It sees this and the project brief, not this chat.",
+            }),
+            worktree: Schema.optionalKey(Schema.Boolean).annotate({
+              description:
+                "Give the thread its own copy of the code. Defaults to true. Use false only for work that changes no files.",
+            }),
+          }),
+          output: ProjectChat.Thread,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const project = yield* requireProject(context.sessionID)
+              const now = yield* Clock.currentTimeMillis
+              const id = `thr_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`
+              const thread = yield* locks.withLock(project.id)(
+                Effect.gen(function* () {
+                  const queued = yield* writeThread({
+                    id,
+                    projectID: project.id,
+                    title: input.title,
+                    prompt: input.prompt,
+                    status: "queued",
+                    worktree: input.worktree ?? true,
+                    createdAt: now,
+                    updatedAt: now,
+                  })
+                  const running = (yield* threadsOf(project.id)).filter(
+                    (thread) => thread.status === "working" || thread.status === "waiting",
+                  ).length
+                  if (running >= project.limit) return queued
+                  return yield* attempt(project, queued)
+                }),
+              )
+              if (thread.status === "failed") return yield* new ToolFailure({ message: thread.summary ?? "Failed" })
+              return {
+                output: thread,
+                content:
+                  thread.status === "queued"
+                    ? `Thread ${id} is queued. ${project.limit} threads are already working; it starts when one finishes.`
+                    : `Started thread ${id} in ${thread.directory}. Its report will arrive here.`,
+              }
+            }).pipe(Effect.mapError(toolFailure("Unable to start the thread"))),
+        })
+        editor.add({
+          name: "thread_list",
+          description: "List this project's threads and their status.",
+          input: Schema.Struct({}),
+          output: Schema.String,
+          options: { codemode: false },
+          execute: (_input, context) =>
+            Effect.gen(function* () {
+              const project = yield* requireProject(context.sessionID)
+              const threads = yield* threadsOf(project.id)
+              if (threads.length === 0) return { output: "This project has no threads yet." }
+              return {
+                output: threads
+                  .map((thread) =>
+                    [`${thread.id} [${thread.status}] ${thread.title}`, thread.directory, thread.summary]
+                      .filter(Boolean)
+                      .join("\n  "),
+                  )
+                  .join("\n"),
+              }
+            }).pipe(Effect.mapError(toolFailure("Unable to list the threads"))),
+        })
+        editor.add({
+          name: "thread_read",
+          description: "Read a thread's latest message in full.",
+          input: Schema.Struct({ thread: ThreadID }),
+          output: Schema.String,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const thread = yield* requireThread(yield* requireProject(context.sessionID), input.thread)
+              if (!thread.sessionID) return { output: `The thread is ${thread.status} and has not started.` }
+              const answer = yield* lastAnswer(Session.ID.make(thread.sessionID))
+              return { output: `[${thread.status}]\n${answer.text || "(no message yet)"}` }
+            }).pipe(Effect.mapError(toolFailure("Unable to read the thread"))),
+        })
+        editor.add({
+          name: "thread_message",
+          description:
+            "Send a message to a thread, to steer it while it works or to give it more work after it finished. It reports back again.",
+          input: Schema.Struct({ thread: ThreadID, text: NonEmpty }),
+          output: Schema.String,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const project = yield* requireProject(context.sessionID)
+              const queued = yield* locks.withLock(project.id)(
+                Effect.gen(function* () {
+                  const thread = yield* requireThread(project, input.thread)
+                  if (thread.sessionID) return
+                  if (thread.status !== "queued")
+                    return yield* new ToolFailure({ message: "The thread never started. Start a new one." })
+                  yield* writeThread({ ...thread, prompt: `${thread.prompt}\n\n${input.text}` })
+                  return true
+                }),
+              )
+              if (queued) return { output: "The thread is queued. The message was added to its prompt." }
+              const thread = yield* requireThread(project, input.thread)
+              yield* ctx.session.prompt({
+                sessionID: Session.ID.make(thread.sessionID ?? ""),
+                text: input.text,
+                metadata: { [originKey]: { sessionID: context.sessionID } },
+              })
+              return { output: "Message delivered." }
+            }).pipe(Effect.mapError(toolFailure("Unable to message the thread"))),
+        })
+        editor.add({
+          name: "thread_stop",
+          description: "Stop a thread. Its session and its changes stay, and thread_message can start it again.",
+          input: Schema.Struct({ thread: ThreadID }),
+          output: Schema.String,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const thread = yield* requireThread(yield* requireProject(context.sessionID), input.thread)
+              yield* stop(thread)
+              return { output: "Stopped." }
+            }).pipe(Effect.mapError(toolFailure("Unable to stop the thread"))),
+        })
+        editor.add({
+          name: "project_brief",
+          description:
+            "Replace the project brief: the lasting facts, decisions and rules that this chat and every thread read. Send the whole brief, since what you leave out is removed.",
+          input: Schema.Struct({ brief: Schema.String.check(Schema.isMaxLength(40_000)) }),
+          output: Schema.String,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const project = yield* requireProject(context.sessionID)
+              yield* update(project.id, { brief: input.brief })
+              return { output: "The project brief was replaced." }
+            }).pipe(Effect.mapError(toolFailure("Unable to change the project brief"))),
+        })
+      })
+      .pipe(Effect.orDie)
+
+    // Threads left in the queue by an earlier process have no finishing thread to start them.
+    yield* Effect.gen(function* () {
+      const entries = yield* KV.scanAll(ctx.storage, projectKey(""), 100)
+      yield* Effect.forEach(
+        entries.flatMap((entry) => Option.toArray(decodeProject(entry.value))),
+        (project) =>
+          project.directory === ctx.location.directory ? locks.withLock(project.id)(pump(project)) : Effect.void,
+        { discard: true },
+      )
+    }).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("failed to start queued project threads", { cause })),
+      Effect.forkScoped,
+    )
+  }),
+})
+
+function clip(text: string, length: number) {
+  return text.length > length ? `${text.slice(0, length - 1)}…` : text
+}
+
+function escape(text: string) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;")
+}
+
+// The title becomes a folder name, so it keeps nothing a path could give a meaning to.
+function slug(title: string) {
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .slice(0, 40)
+      .replace(/^-+|-+$/g, "") || "thread"
+  )
+}
+
+function message(error: unknown) {
+  return error instanceof Error && error.message ? error.message : String(error)
+}
