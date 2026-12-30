@@ -568,6 +568,7 @@ fn shell(s: &App, p: &Pal, cx: &mut Cx<App>, zoom: f32) -> El {
         }
         let panel_body = draft_handoff(s, panel_body)
             .child(if s.settings_open() { settings_region(s, p, settings_sz) } else { match &*s.route {
+                Route::Home if crate::project_chat::shown(s) => crate::project_chat::page(s, p, panel_sz.0),
                 Route::Home if home_needs_panel => home_region(
                     s,
                     p,
@@ -578,7 +579,7 @@ fn shell(s: &App, p: &Pal, cx: &mut Cx<App>, zoom: f32) -> El {
                 ),
                 Route::Home => home::connection(s, p),
                 Route::Automations => automations_region(s, p, [panel_sz.0, panel_sz.1]),
-                Route::Session { id, .. } => session_page(s, p, id),
+                Route::Session { id, .. } => crate::project_chat::session_page(s, p, id, cx),
                 Route::Draft(_) => draft_region(s, p, panel_sz),
             } });
         let drop_overlay = (!focused_pane).then(|| crate::dropzone::overlay(s, p, panel_sz).clip_corners([10.0, 10.0, drop_bot_r, drop_bot_r]));

@@ -10,6 +10,9 @@ impl App {
     /// extensions, MCP server lists, and terminal shell detection on `*.updated` / `credential.*` /
     /// `mcp.status.changed` SSE events.
     pub(super) fn invalidate_catalogs_on_event(&mut self, ty: &str, data: &Value, mut tx: Option<&mut Tx>) -> bool {
+        if ty == crate::project_chat::CHANGED_EVENT {
+            return crate::project_chat::changed(self);
+        }
         if !matches!(
             ty,
             "provider.updated"

@@ -1068,6 +1068,7 @@ dependencies = [
  "opencode-feature-panels",
  "opencode-feature-plugin-boot",
  "opencode-feature-plugin-dormancy",
+ "opencode-feature-project-chat",
  "opencode-feature-projects",
  "opencode-feature-restore",
  "opencode-feature-review",
@@ -1539,6 +1540,20 @@ dependencies = [
  "opencode-plugin-spec",
  "opencode-runtime",
  "rune",
+ "serde_json",
+]
+
+[[package]]
+name = "opencode-feature-project-chat"
+version = "0.0.1"
+dependencies = [
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-kit",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "rune-theme-opencode",
  "serde_json",
 ]
 
