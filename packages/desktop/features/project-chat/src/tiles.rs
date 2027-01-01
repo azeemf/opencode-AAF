@@ -154,7 +154,21 @@ pub fn tiles_page<H: ProjectChatHost + 'static>(
                     .child(el().size(6.0, 6.0).radius(3.0).fill(dot(p, status)).a11y_hidden())
                     .child(text(format!("{}: {count}", status_label(status))).font(SMALL).color(p.muted))
             })
-        }));
+        }))
+        .children({
+            let archived = chat.archived().count();
+            (archived > 0).then(|| {
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(p.icon_faint).a11y_hidden())
+                    .child(
+                        text(format!("{}: {archived}", t!("rune.projectChat.status.archived")))
+                            .font(SMALL)
+                            .color(p.muted),
+                    )
+            })
+        });
     let header = row()
         .key("project-chat-tiles-header")
         .w_full()
@@ -189,8 +203,9 @@ pub fn tiles_page<H: ProjectChatHost + 'static>(
             .py(10.0)
             .child(text(t!("rune.projectChat.threads.empty")).font(opencode_ui::style::UI).color(p.muted).wrap())
     } else {
+        // Archived threads stay in the tiled space, marked and grouped after the active ones.
         let mut ordered: Vec<&Thread> = chat.threads.iter().rev().collect();
-        ordered.sort_by_key(|thread| status_rank(thread.status));
+        ordered.sort_by_key(|thread| (thread.archived, status_rank(thread.status)));
         let mut grid = col().key("project-chat-tiles-grid").w_full().gap(0.0);
         for (row_index, chunk) in ordered.chunks(columns).enumerate() {
             let mut line = row().key(format!("project-chat-tiles-row-{row_index}")).w_full().gap(0.0);
@@ -232,9 +247,28 @@ fn tile<H: ProjectChatHost + 'static>(
     row_h: f32,
 ) -> El {
     let selected = thread.session.as_deref() == Some(session);
-    let status = status_label(thread.status);
+    let status = if thread.archived {
+        format!("{} · {}", t!("rune.projectChat.status.archived"), status_label(thread.status))
+    } else {
+        status_label(thread.status).to_owned()
+    };
     let k = &kit(p);
     let mut actions = row().gap(2.0).center_y();
+    if thread.archived {
+        let (id, restore) = (chat.id.clone(), thread.id.clone());
+        actions = actions.child(
+            IconButton::new(&ic::OUTLINE_UNDO)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(t!("rune.projectChat.unarchive"))
+                .on_press(move |s: &mut H, _: &mut Tx| {
+                    s.spawn_job(Job::Unarchive { id: id.clone(), thread: restore.clone() })
+                })
+                .build(k)
+                .key(format!("project-chat-tile-unarchive-{}", thread.id))
+                .help(t!("rune.projectChat.unarchive")),
+        );
+    }
     if thread.status.is_open() {
         let (id, stop) = (chat.id.clone(), thread.id.clone());
         actions = actions.child(
@@ -272,8 +306,12 @@ fn tile<H: ProjectChatHost + 'static>(
                 .min_h(24.0)
                 .gap(6.0)
                 .center_y()
-                .child(el().size(8.0, 8.0).radius(4.0).fill(dot(p, thread.status)).a11y_hidden())
-                .child(text(status).font(LABEL).color(p.muted))
+                .child(
+                    el().size(8.0, 8.0).radius(4.0)
+                        .fill(if thread.archived { p.icon_faint } else { dot(p, thread.status) })
+                        .a11y_hidden(),
+                )
+                .child(text(status.clone()).font(LABEL).color(p.muted))
                 .child(spacer())
                 .child(actions),
         )

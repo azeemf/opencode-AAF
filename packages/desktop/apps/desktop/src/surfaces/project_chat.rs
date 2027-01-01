@@ -264,21 +264,23 @@ fn seed_tiles_scene(s: &mut App) {
             .nth(index)
             .map(|info| info.id.to_string())
     };
-    let thread = |id: &str, title: &str, status: Status, session: Option<String>, summary: &str| Thread {
+    let thread = |id: &str, title: &str, status: Status, archived: bool, session: Option<String>, summary: &str| Thread {
         id: id.to_owned(),
         title: title.to_owned(),
         status,
+        archived,
         session,
         summary: summary.to_owned(),
     };
     let threads = vec![
-        thread("thr_review", "Review the reconnect change", Status::Waiting, thread_session(0), "Ready for review."),
-        thread("thr_titles", "Sidebar shows stale session titles", Status::Working, thread_session(1), "Updating the sidebar cache and running the fixture suite."),
-        thread("thr_docs", "Document the thread workflow", Status::Queued, None, ""),
-        thread("thr_shortcuts", "Add keyboard shortcuts to the command palette", Status::Done, thread_session(2), "Shortcuts added to the palette and help panel."),
-        thread("thr_flaky", "Investigate the flaky reconnect test", Status::Failed, None, "Could not reproduce the timeout: the test server did not start in time."),
-        thread("thr_cache", "Drop the unused tile cache eviction path", Status::Stopped, None, "Stopped."),
-        thread("thr_scroll", "Profile scroll jank in long transcripts", Status::Done, thread_session(3), "Scroll jank came from duplicate layout passes."),
+        thread("thr_review", "Review the reconnect change", Status::Waiting, false, thread_session(0), "Ready for review."),
+        thread("thr_titles", "Sidebar shows stale session titles", Status::Working, false, thread_session(1), "Updating the sidebar cache and running the fixture suite."),
+        thread("thr_docs", "Document the thread workflow", Status::Queued, false, None, ""),
+        thread("thr_shortcuts", "Add keyboard shortcuts to the command palette", Status::Done, false, thread_session(2), "Shortcuts added to the palette and help panel."),
+        thread("thr_flaky", "Investigate the flaky reconnect test", Status::Failed, false, None, "Could not reproduce the timeout: the test server did not start in time."),
+        thread("thr_cache", "Drop the unused tile cache eviction path", Status::Stopped, false, None, "Stopped."),
+        thread("thr_scroll", "Profile scroll jank in long transcripts", Status::Done, false, thread_session(3), "Scroll jank came from duplicate layout passes."),
+        thread("thr_audit", "Audit the settings migration", Status::Done, true, thread_session(4), "Migration audited and documented."),
     ];
     let chat = Chat {
         id: project_id.clone(),

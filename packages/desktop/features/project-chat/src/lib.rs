@@ -124,6 +124,8 @@ pub struct State {
     pub brief: TextEdit,
     /// Whether the thread lists show every finished thread.
     pub all_threads: bool,
+    /// Whether the thread lists also show archived threads.
+    pub show_archived: bool,
     /// Whether the threads are shown as a list or in the tiled view.
     pub tiles: Tiles,
 }
@@ -261,6 +263,13 @@ pub fn apply(s: &mut dyn ProjectChatHost, reply: Reply, tx: &mut Tx) {
         Reply::Stopped(Err(failure)) => {
             let message = failure.message();
             s.toast_fail(opencode_i18n::t!("rune.projectChat.stopFailed").to_owned(), message);
+        }
+        Reply::Unarchived(Ok(())) => {
+            step(&mut s.project_chat_mut().load, LoadEvent::Changed);
+        }
+        Reply::Unarchived(Err(failure)) => {
+            let message = failure.message();
+            s.toast_fail(opencode_i18n::t!("rune.projectChat.unarchiveFailed").to_owned(), message);
         }
     }
     tx.instant();

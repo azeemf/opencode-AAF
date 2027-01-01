@@ -39,6 +39,8 @@ pub struct Thread {
     pub id: String,
     pub title: String,
     pub status: Status,
+    /// Put away after it finished. Archived threads keep their status and stay readable.
+    pub archived: bool,
     /// None while the thread waits in the queue.
     pub session: Option<String>,
     pub summary: String,
@@ -77,8 +79,19 @@ impl Chat {
         self.session == session || self.threads.iter().any(|t| t.session.as_deref() == Some(session))
     }
 
+    /// The threads in the active list and counts.
+    pub fn active(&self) -> impl Iterator<Item = &Thread> {
+        self.threads.iter().filter(|t| !t.archived)
+    }
+
+    /// The threads put away.
+    pub fn archived(&self) -> impl Iterator<Item = &Thread> {
+        self.threads.iter().filter(|t| t.archived)
+    }
+
+    /// How many active threads have `status`. Archived threads are not counted.
     pub fn count(&self, status: Status) -> usize {
-        self.threads.iter().filter(|t| t.status == status).count()
+        self.active().filter(|t| t.status == status).count()
     }
 }
 
@@ -88,6 +101,7 @@ impl Thread {
             id: text(value, "id")?,
             title: text(value, "title")?,
             status: Status::parse(value["status"].as_str()?)?,
+            archived: value["archived"].as_bool().unwrap_or(false),
             session: text(value, "sessionID"),
             summary: text(value, "summary").unwrap_or_default(),
         })

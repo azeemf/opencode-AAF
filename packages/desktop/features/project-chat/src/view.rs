@@ -330,20 +330,22 @@ fn threads_group<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, shown: &[&T
 const FINISHED: usize = 4;
 
 fn threads<H: ProjectChatHost + 'static>(s: &H, p: &Pal, chat: &Chat, session: Option<&str>) -> El {
-    let list = col().w_full().gap(8.0);
+    let mut list = col().w_full().gap(8.0);
     if chat.threads.is_empty() {
         return list.child(text(t!("rune.projectChat.threads.empty")).font(SMALL).color(p.faint).px(8.0).wrap());
     }
+    let active: Vec<&Thread> = chat.active().collect();
+    let archived: Vec<&Thread> = chat.archived().collect();
     let finished = |thread: &&Thread| matches!(thread.status, Status::Done | Status::Stopped);
-    let total = chat.threads.iter().filter(finished).count();
+    let total = active.iter().filter(|thread| finished(thread)).count();
     let all = s.project_chat().all_threads;
     // The threads are oldest first. The open one always shows.
     let mut skip = if all { 0 } else { total.saturating_sub(FINISHED) };
-    let shown: Vec<&Thread> = chat
-        .threads
+    let shown: Vec<&Thread> = active
         .iter()
+        .copied()
         .filter(|thread| {
-            let hide = skip > 0 && finished(thread);
+            let hide = skip > 0 && finished(&thread);
             if hide {
                 skip -= 1;
             }
@@ -351,7 +353,11 @@ fn threads<H: ProjectChatHost + 'static>(s: &H, p: &Pal, chat: &Chat, session: O
         })
         .collect();
     let more = (total > FINISHED).then(|| {
-        let label = if all { t!("rune.projectChat.threads.fewer").to_owned() } else { t!("rune.projectChat.threads.all", count = chat.threads.len()) };
+        let label = if all {
+            t!("rune.projectChat.threads.fewer").to_owned()
+        } else {
+            t!("rune.projectChat.threads.all", count = active.len())
+        };
         list_row(p, "project-chat-more", &label, false)
             .child(text(label.clone()).font(SMALL).color(p.muted).a11y_hidden())
             .on_press(|s: &mut H, tx: &mut Tx| {
@@ -360,7 +366,60 @@ fn threads<H: ProjectChatHost + 'static>(s: &H, p: &Pal, chat: &Chat, session: O
                 tx.instant();
             })
     });
-    list.children(Status::ALL.into_iter().filter_map(|status| threads_group::<H>(p, chat, &shown, status, session))).children(more)
+    if active.is_empty() {
+        list = list.child(text(t!("rune.projectChat.threads.emptyActive")).font(SMALL).color(p.faint).px(8.0).wrap());
+    }
+    list = list
+        .children(Status::ALL.into_iter().filter_map(|status| threads_group::<H>(p, chat, &shown, status, session)))
+        .children(more);
+    if archived.is_empty() {
+        return list;
+    }
+    let show_archived = s.project_chat().show_archived;
+    let toggle_label = if show_archived {
+        t!("rune.projectChat.threads.archived.hide").to_owned()
+    } else {
+        t!("rune.projectChat.threads.archived.show", count = archived.len())
+    };
+    list = list.child(
+        list_row(p, "project-chat-archived-toggle", &toggle_label, false)
+            .child(icon(&ic::ARCHIVE, 14.0).color(p.icon_faint).a11y_hidden())
+            .child(text(toggle_label.clone()).font(SMALL).color(p.muted).a11y_hidden())
+            .on_press(|s: &mut H, tx: &mut Tx| {
+                let st = s.project_chat_mut();
+                st.show_archived = !st.show_archived;
+                tx.instant();
+            }),
+    );
+    let current_archived =
+        session.is_some_and(|current| archived.iter().any(|thread| thread.session.as_deref() == Some(current)));
+    if show_archived || current_archived {
+        let rows: Vec<&Thread> = if show_archived {
+            archived.into_iter().rev().collect()
+        } else {
+            archived.into_iter().filter(|thread| thread.session.as_deref() == session).collect()
+        };
+        list = list.child(archived_group::<H>(p, chat, &rows, session));
+    }
+    list
+}
+
+/// Archived threads under one heading, newest first, each still openable and restorable.
+fn archived_group<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, rows: &[&Thread], session: Option<&str>) -> El {
+    let heading = row()
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(&ic::ARCHIVE, 12.0).color(p.icon_faint).a11y_hidden())
+        .child(text(t!("rune.projectChat.threads.archived")).role("heading").level(3).font(LABEL).color(p.muted))
+        .child(text(opencode_i18n::integer(rows.len() as i64)).font(LABEL).color(p.faint));
+    col()
+        .key("project-chat-group-archived")
+        .w_full()
+        .child(heading)
+        .children(rows.iter().map(|thread| thread_row::<H>(p, chat, thread, session)))
 }
 
 fn thread_row<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, thread: &Thread, session: Option<&str>) -> El {
@@ -384,6 +443,21 @@ fn thread_row<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, thread: &Threa
                 .build(&kit(p))
                 .key(format!("project-chat-stop-{}", thread.id))
                 .help(t!("rune.projectChat.stop")),
+        );
+    }
+    if thread.archived {
+        let (id, restore) = (chat.id.clone(), thread.id.clone());
+        item = item.child(
+            IconButton::new(&ic::OUTLINE_UNDO)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(t!("rune.projectChat.unarchive"))
+                .on_press(move |s: &mut H, _: &mut Tx| {
+                    s.spawn_job(Job::Unarchive { id: id.clone(), thread: restore.clone() })
+                })
+                .build(&kit(p))
+                .key(format!("project-chat-unarchive-{}", thread.id))
+                .help(t!("rune.projectChat.unarchive")),
         );
     }
     match thread.session.clone() {

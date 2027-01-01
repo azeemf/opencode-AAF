@@ -25,7 +25,16 @@ const DEFAULT_LIMIT = 3
 const REPORT_LIMIT = 6_000
 const SUMMARY_LIMIT = 400
 const metadataKey = "projectChat"
-const CHAT_TOOLS = ["thread_start", "thread_list", "thread_read", "thread_message", "thread_stop", "project_brief"]
+const CHAT_TOOLS = [
+  "thread_start",
+  "thread_list",
+  "thread_read",
+  "thread_message",
+  "thread_stop",
+  "thread_archive",
+  "thread_unarchive",
+  "project_brief",
+]
 const THREAD_TOOLS = ["thread_report"]
 
 // Created on first use: Workers forbid random values while a module loads.
@@ -227,7 +236,7 @@ export const Plugin = define({
     // Starts queued threads while there is room. Callers hold the project's lock.
     const pump = Effect.fn("ProjectChatPlugin.pump")(function* (project: Info) {
       while (true) {
-        const threads = yield* threadsOf(project.id)
+        const threads = (yield* threadsOf(project.id)).filter((thread) => thread.archived !== true)
         const running = threads.filter((thread) => thread.status === "working" || thread.status === "waiting").length
         const next = threads.find((thread) => thread.status === "queued")
         if (!next || running >= project.limit) return
@@ -248,6 +257,8 @@ export const Plugin = define({
         const project = yield* readProject(projectID)
         const thread = yield* readThread(projectID, threadID)
         if (!project || !thread) return
+        // Archived threads are put away, so a stale run event leaves them and their last state alone.
+        if (thread.archived === true) return
         const patch = update(thread)
         if (!patch) return
         const next = yield* writeThread({ ...thread, ...patch })
@@ -272,6 +283,21 @@ export const Plugin = define({
       if (thread.status !== "queued" && thread.status !== "working" && thread.status !== "waiting") return
       yield* settle(thread.projectID, thread.id, () => ({ status: "stopped", summary: "Stopped." }))
       if (thread.sessionID) yield* interrupt(Session.ID.make(thread.sessionID))
+    })
+
+    // Callers hold the project's lock. Only finished threads can be archived, and archiving keeps their status.
+    const setArchived = Effect.fn("ProjectChatPlugin.setArchived")(function* (
+      project: Info,
+      threadID: string,
+      archived: boolean,
+    ) {
+      const thread = yield* readThread(project.id, threadID)
+      if (!thread) return { ok: false as const, reason: "missing" as const }
+      if ((thread.archived === true) === archived) return { ok: true as const, thread, changed: false }
+      if (archived && thread.status !== "done" && thread.status !== "failed" && thread.status !== "stopped")
+        return { ok: false as const, reason: "active" as const, status: thread.status }
+      const next = yield* writeThread({ ...thread, archived })
+      return { ok: true as const, thread: next, changed: true }
     })
 
     const projectName = Effect.fn("ProjectChatPlugin.projectName")(function* (id: string, directory: string) {
@@ -408,6 +434,33 @@ export const Plugin = define({
             yield* stop(thread)
             return yield* overview(project)
           }),
+        archive: (input, context) =>
+          Effect.gen(function* () {
+            const project = yield* readProject(input.id)
+            if (!project) return yield* Effect.fail(context.error("not_found", "Project not found", { id: input.id }))
+            const outcome = yield* locks.withLock(project.id)(setArchived(project, input.threadID, true))
+            if (!outcome.ok) {
+              if (outcome.reason === "missing")
+                return yield* Effect.fail(context.error("not_found", "Thread not found", { id: input.threadID }))
+              return yield* Effect.fail(
+                context.error(
+                  "invalid_state",
+                  `Thread ${input.threadID} is still ${outcome.status}. Stop it before archiving it.`,
+                  { id: input.threadID },
+                ),
+              )
+            }
+            return yield* overview(project)
+          }),
+        unarchive: (input, context) =>
+          Effect.gen(function* () {
+            const project = yield* readProject(input.id)
+            if (!project) return yield* Effect.fail(context.error("not_found", "Project not found", { id: input.id }))
+            const outcome = yield* locks.withLock(project.id)(setArchived(project, input.threadID, false))
+            if (!outcome.ok)
+              return yield* Effect.fail(context.error("not_found", "Thread not found", { id: input.threadID }))
+            return yield* overview(project)
+          }),
       })
       .pipe(Effect.orDie)
 
@@ -536,7 +589,8 @@ export const Plugin = define({
       if (!found?.threadID) return
       const project = yield* readProject(found.projectID)
       const thread = yield* readThread(found.projectID, found.threadID)
-      if (!project || !thread || thread.sessionID !== sessionID) return
+      // Archived threads are put away and no longer report back to the chat.
+      if (!project || !thread || thread.sessionID !== sessionID || thread.archived === true) return
       return { project, thread }
     })
     const requireThreadSession = (sessionID: Session.ID) =>
@@ -594,7 +648,7 @@ export const Plugin = define({
                     updatedAt: now,
                   })
                   const running = (yield* threadsOf(project.id)).filter(
-                    (thread) => thread.status === "working" || thread.status === "waiting",
+                    (thread) => thread.archived !== true && (thread.status === "working" || thread.status === "waiting"),
                   ).length
                   if (running >= project.limit) return queued
                   return yield* attempt(project, queued)
@@ -612,19 +666,33 @@ export const Plugin = define({
         })
         editor.add({
           name: "thread_list",
-          description: "List this project's threads and their status.",
-          input: Schema.Struct({}),
+          description:
+            "List this project's threads and their status. Archived threads are hidden unless include_archived is true.",
+          input: Schema.Struct({
+            include_archived: Schema.optionalKey(Schema.Boolean).annotate({
+              description: "Include archived threads, which are hidden by default.",
+            }),
+          }),
           output: Schema.String,
           options: { codemode: false },
-          execute: (_input, context) =>
+          execute: (input, context) =>
             Effect.gen(function* () {
               const project = yield* requireProject(context.sessionID)
-              const threads = yield* threadsOf(project.id)
-              if (threads.length === 0) return { output: "This project has no threads yet." }
+              const all = yield* threadsOf(project.id)
+              if (all.length === 0) return { output: "This project has no threads yet." }
+              const threads = input.include_archived ? all : all.filter((thread) => thread.archived !== true)
+              if (threads.length === 0)
+                return {
+                  output: `This project has no active threads. ${all.length} archived; pass include_archived to list them.`,
+                }
               return {
                 output: threads
                   .map((thread) =>
-                    [`${thread.id} [${thread.status}] ${thread.title}`, thread.directory, thread.summary]
+                    [
+                      `${thread.id} [${thread.status}${thread.archived === true ? ", archived" : ""}] ${thread.title}`,
+                      thread.directory,
+                      thread.summary,
+                    ]
                       .filter(Boolean)
                       .join("\n  "),
                   )
@@ -659,6 +727,10 @@ export const Plugin = define({
               const queued = yield* locks.withLock(project.id)(
                 Effect.gen(function* () {
                   const thread = yield* requireThread(project, input.thread)
+                  if (thread.archived === true)
+                    return yield* new ToolFailure({
+                      message: "The thread is archived. Unarchive it with thread_unarchive before sending it more work.",
+                    })
                   if (thread.sessionID) return
                   if (thread.status !== "queued")
                     return yield* new ToolFailure({ message: "The thread never started. Start a new one." })
@@ -668,6 +740,10 @@ export const Plugin = define({
               )
               if (queued) return { output: "The thread is queued. The message was added to its prompt." }
               const thread = yield* requireThread(project, input.thread)
+              if (thread.archived === true)
+                return yield* new ToolFailure({
+                  message: "The thread is archived. Unarchive it with thread_unarchive before sending it more work.",
+                })
               yield* ctx.session.prompt({
                 sessionID: Session.ID.make(thread.sessionID ?? ""),
                 text: input.text,
@@ -688,6 +764,57 @@ export const Plugin = define({
               yield* stop(thread)
               return { output: "Stopped." }
             }).pipe(Effect.mapError(toolFailure("Unable to stop the thread"))),
+        })
+        editor.add({
+          name: "thread_archive",
+          description:
+            "Archive a finished thread (done, failed or stopped) so it leaves the active thread list. It stays readable with thread_read and thread_list include_archived, and thread_unarchive restores it. Stop a queued, working or waiting thread first.",
+          input: Schema.Struct({ thread: ThreadID }),
+          output: ProjectChat.Thread,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const project = yield* requireProject(context.sessionID)
+              const outcome = yield* locks.withLock(project.id)(setArchived(project, input.thread, true))
+              if (!outcome.ok) {
+                if (outcome.reason === "missing")
+                  return yield* new ToolFailure({
+                    message: `No thread ${input.thread}. Use thread_list to see this project's threads.`,
+                  })
+                return yield* new ToolFailure({
+                  message: `Thread ${input.thread} is still ${outcome.status}. Stop it first with thread_stop, then archive it.`,
+                })
+              }
+              return {
+                output: outcome.thread,
+                content: outcome.changed
+                  ? `Archived thread ${input.thread}. It is hidden from the active thread list and can be restored with thread_unarchive.`
+                  : `Thread ${input.thread} is already archived.`,
+              }
+            }).pipe(Effect.mapError(toolFailure("Unable to archive the thread"))),
+        })
+        editor.add({
+          name: "thread_unarchive",
+          description:
+            "Restore an archived thread to the active thread list. Its session and changes are unchanged.",
+          input: Schema.Struct({ thread: ThreadID }),
+          output: ProjectChat.Thread,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const project = yield* requireProject(context.sessionID)
+              const outcome = yield* locks.withLock(project.id)(setArchived(project, input.thread, false))
+              if (!outcome.ok)
+                return yield* new ToolFailure({
+                  message: `No thread ${input.thread}. Use thread_list to see this project's threads.`,
+                })
+              return {
+                output: outcome.thread,
+                content: outcome.changed
+                  ? `Restored thread ${input.thread} to the active thread list.`
+                  : `Thread ${input.thread} is not archived.`,
+              }
+            }).pipe(Effect.mapError(toolFailure("Unable to unarchive the thread"))),
         })
         editor.add({
           name: "thread_report",
