@@ -262,6 +262,9 @@ impl session_view::TimelineHost for App {
         state::composer_rim_card(self)
     }
     fn content_width(&self) -> f32 {
+        if let Some(width) = crate::project_chat::tile_content_width() {
+            return width;
+        }
         narrow::content_width(self).unwrap_or_else(|| self.settings.timeline_width.width().content())
     }
     fn timeline_frame(&self) -> Option<&'static str> {

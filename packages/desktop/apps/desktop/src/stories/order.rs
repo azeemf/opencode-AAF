@@ -101,6 +101,7 @@ pub(crate) const ORDER: &[&str] = &[
     "Projects/Open project",
     "Projects/Project switcher",
     "Projects/Quick open (⌘O)",
+    "Projects/Project chat tiles",
     "Search/Message matches",
     "Dev/Rewind",
     "Timeline/Event marks",

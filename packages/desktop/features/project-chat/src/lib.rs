@@ -8,13 +8,16 @@
 
 mod model;
 mod request;
+mod tiles;
 pub mod view;
 
 use opencode_kit::servers::ServerKey;
-use rune::{Icon, TextEdit, Tx};
+use opencode_ui::palette::Pal;
+use rune::{El, Icon, TextEdit, Tx};
 
 pub use model::{Chat, Status, Thread};
 pub use request::{Change, Failure, Job, Reply, execute};
+pub use tiles::Tiles;
 
 /// The SSE event the server sends when a project or one of its threads changes.
 pub const CHANGED_EVENT: &str = "rpc.opencode.project-chat.changed";
@@ -28,6 +31,13 @@ pub static ICON: Icon = Icon {
     name: "project-chat",
     view: 16.0,
     body: r#"<path d="M2.5 2.5H13.5V8.5H7L4.5 11V8.5H2.5V2.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8.5 11H13.5M8.5 13.5H11.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+/// The tile grid toggle beside the thread list.
+pub static TILES_ICON: Icon = Icon {
+    name: "project-chat-tiles",
+    view: 16.0,
+    body: r#"<rect x="2" y="2" width="5" height="5" rx="1" stroke="currentColor"/><rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor"/><rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor"/><rect x="9" y="9" width="5" height="5" rx="1" stroke="currentColor"/>"#,
 };
 
 /// The read of the active server's chats.
@@ -114,6 +124,8 @@ pub struct State {
     pub brief: TextEdit,
     /// Whether the thread lists show every finished thread.
     pub all_threads: bool,
+    /// Whether the threads are shown as a list or in the tiled view.
+    pub tiles: Tiles,
 }
 
 impl State {
@@ -125,6 +137,11 @@ impl State {
     /// The chat `session` is, or is a thread of.
     pub fn chat_with(&self, session: &str) -> Option<&Chat> {
         self.chats.iter().find(|c| c.holds(session))
+    }
+
+    /// Whether the tiled view is open for the project chat `chat`.
+    pub fn tiles_open_for(&self, chat: &str) -> bool {
+        tiles::is_open_for(self, chat)
     }
 }
 
@@ -150,6 +167,10 @@ pub trait ProjectChatHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedbac
     fn new_session(&mut self, directory: &str, tx: &mut Tx);
     /// The newest sessions of `chat`'s project that are neither the chat nor its threads.
     fn sessions(&self, chat: &Chat) -> Vec<Session>;
+    /// The live read-only session timeline for a thread's session, when its transcript is loaded.
+    fn live_session_view(&self, session: &str, p: &Pal, content_w: f32) -> Option<El>;
+    /// Starts and keeps the reads for the tiled view's thread sessions.
+    fn load_tiles(&mut self, tx: &mut Tx);
     /// Marks each thread's session as one wherever sessions are listed.
     fn mark_threads(&mut self, before: &[Chat]);
 }
@@ -168,6 +189,7 @@ pub fn poll(s: &mut dyn ProjectChatHost, now: f64, tx: &mut Tx) -> bool {
         *s.project_chat_mut() = State { server: Some(server), ..State::default() };
         redraw = true;
     }
+    s.load_tiles(tx);
     if !s.connected() {
         return redraw;
     }
@@ -194,12 +216,14 @@ pub fn apply(s: &mut dyn ProjectChatHost, reply: Reply, tx: &mut Tx) {
             let before = std::mem::replace(&mut st.chats, chats);
             step(&mut st.load, LoadEvent::Read);
             s.mark_threads(&before);
+            reconcile_tiles(s);
         }
         Reply::Listed(Err(Failure::Unsupported)) => {
             let st = s.project_chat_mut();
             let before = std::mem::take(&mut st.chats);
             step(&mut st.load, LoadEvent::Unsupported);
             s.mark_threads(&before);
+            reconcile_tiles(s);
         }
         Reply::Listed(Err(Failure::Said(message))) => {
             step(&mut s.project_chat_mut().load, LoadEvent::Failed { now, message: &message });
@@ -244,6 +268,53 @@ pub fn apply(s: &mut dyn ProjectChatHost, reply: Reply, tx: &mut Tx) {
 
 /// Opens the chat of the project at `directory`. The server makes it the first time, and again if
 /// its session was deleted.
+/// Opens the tiled view of `chat` while `session` stays the routed session.
+pub fn toggle_tiles(s: &mut dyn ProjectChatHost, chat: &str, tx: &mut Tx) {
+    let effects = tiles::step(&mut s.project_chat_mut().tiles, tiles::Event::Toggle { chat: chat.to_owned() });
+    apply_tiles(s, effects, tx);
+}
+
+/// Opens the project chat session and shows its threads tiled.
+pub fn open_chat_tiles(s: &mut dyn ProjectChatHost, chat: &str, session: &str, tx: &mut Tx) {
+    let effects = tiles::step(
+        &mut s.project_chat_mut().tiles,
+        tiles::Event::OpenChat { chat: chat.to_owned(), session: session.to_owned() },
+    );
+    apply_tiles(s, effects, tx);
+}
+
+/// Closes the tiled view, back to the session's page and thread list.
+pub fn leave_tiles(s: &mut dyn ProjectChatHost, tx: &mut Tx) {
+    let effects = tiles::step(&mut s.project_chat_mut().tiles, tiles::Event::Leave);
+    apply_tiles(s, effects, tx);
+}
+
+/// Opens a thread's session, closing the tiled view.
+pub fn open_thread(s: &mut dyn ProjectChatHost, session: &str, tx: &mut Tx) {
+    let effects = tiles::step(&mut s.project_chat_mut().tiles, tiles::Event::OpenThread { session: session.to_owned() });
+    apply_tiles(s, effects, tx);
+}
+
+fn apply_tiles(s: &mut dyn ProjectChatHost, effects: tiles::Effects, tx: &mut Tx) {
+    if let Some(session) = effects.open {
+        s.open_session(&session, tx);
+    }
+    if effects.redraw {
+        tx.instant();
+    }
+}
+
+/// Closes the tiled view when its chat is gone from the server's list.
+fn reconcile_tiles(s: &mut dyn ProjectChatHost) {
+    let open = match &s.project_chat().tiles {
+        Tiles::Open { chat } => !s.project_chat().chats.iter().any(|c| c.id == *chat),
+        Tiles::List => false,
+    };
+    if open {
+        tiles::step(&mut s.project_chat_mut().tiles, tiles::Event::Leave);
+    }
+}
+
 pub fn open_chat(s: &mut dyn ProjectChatHost, directory: &str, tx: &mut Tx) {
     if s.project_chat().opening.is_some() {
         return;
