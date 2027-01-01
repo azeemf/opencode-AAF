@@ -25,7 +25,8 @@ const DEFAULT_LIMIT = 3
 const REPORT_LIMIT = 6_000
 const SUMMARY_LIMIT = 400
 const metadataKey = "projectChat"
-const TOOLS = ["thread_start", "thread_list", "thread_read", "thread_message", "thread_stop", "project_brief"]
+const CHAT_TOOLS = ["thread_start", "thread_list", "thread_read", "thread_message", "thread_stop", "project_brief"]
+const THREAD_TOOLS = ["thread_report"]
 
 // Created on first use: Workers forbid random values while a module loads.
 let processBoot: string | undefined
@@ -141,28 +142,34 @@ export const Plugin = define({
       return { id: message.id, text }
     })
 
-    // The message ID comes from the answer it reports, and a repeated ID returns the message already in the chat, so
-    // a second report of the same answer changes nothing.
+    // The message ID comes from the event it reports, and a repeated ID returns the message already in the chat, so
+    // a second report of the same event changes nothing.
+    const deliverReport = Effect.fn("ProjectChatPlugin.deliverReport")(function* (
+      project: Info,
+      thread: Thread,
+      answer: { readonly id: string; readonly text: string },
+    ) {
+      yield* ctx.session.synthetic({
+        sessionID: Session.ID.make(project.sessionID),
+        id: SessionMessage.ID.make(`msg_${answer.id.replace(/^msg_/, "")}_${thread.status}`),
+        text: `<thread-report id="${thread.id}" status="${thread.status}" title="${escape(thread.title)}"${thread.directory ? ` directory="${escape(thread.directory)}"` : ""}>\n${escape(clip(answer.text, REPORT_LIMIT)) || "(no message)"}\n</thread-report>`,
+        description: `${thread.title}: ${thread.status}`,
+        metadata: { source: "project-chat", threadID: thread.id, sessionID: thread.sessionID },
+        // The user stopped it, so the chat learns of it on its next turn instead of starting one.
+        ...(thread.status === "stopped" ? { resume: false } : {}),
+      })
+    })
+
     const report = Effect.fn("ProjectChatPlugin.report")(function* (
       project: Info,
       thread: Thread,
       answer: { readonly id: string; readonly text: string },
     ) {
-      yield* ctx.session
-        .synthetic({
-          sessionID: Session.ID.make(project.sessionID),
-          id: SessionMessage.ID.make(`msg_${answer.id.replace(/^msg_/, "")}_${thread.status}`),
-          text: `<thread-report id="${thread.id}" status="${thread.status}" title="${escape(thread.title)}"${thread.directory ? ` directory="${escape(thread.directory)}"` : ""}>\n${escape(clip(answer.text, REPORT_LIMIT)) || "(no message)"}\n</thread-report>`,
-          description: `${thread.title}: ${thread.status}`,
-          metadata: { source: "project-chat", threadID: thread.id, sessionID: thread.sessionID },
-          // The user stopped it, so the chat learns of it on its next turn instead of starting one.
-          ...(thread.status === "stopped" ? { resume: false } : {}),
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("failed to report a thread to its project chat", { threadID: thread.id, cause }),
-          ),
-        )
+      yield* deliverReport(project, thread, answer).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("failed to report a thread to its project chat", { threadID: thread.id, cause }),
+        ),
+      )
     })
 
     const launch = Effect.fn("ProjectChatPlugin.launch")(function* (project: Info, thread: Thread) {
@@ -461,8 +468,13 @@ export const Plugin = define({
               answer?: { readonly id: string; readonly text: string },
             ) => settle(thread.projectID, thread.threadID, change, answer)
 
-            if (event.type === "permission.asked" || event.type === "form.created")
-              return yield* set((item) => (item.status === "working" ? { status: "waiting" } : undefined))
+            if (event.type === "permission.asked" || event.type === "form.created") {
+              const waiting =
+                event.type === "permission.asked"
+                  ? { id: event.data.id, text: waitingPermission(event.data) }
+                  : { id: event.data.form.id, text: waitingForm(event.data.form) }
+              return yield* set((item) => (item.status === "working" ? { status: "waiting" } : undefined), waiting)
+            }
             if (event.type === "permission.replied" || event.type === "form.replied" || event.type === "form.cancelled")
               return yield* set((item) => (item.status === "waiting" ? { status: "working" } : undefined))
             // A subagent's own runs end inside the thread's work.
@@ -518,12 +530,31 @@ export const Plugin = define({
       return yield* new ToolFailure({ message: `No thread ${id}. Use thread_list to see this project's threads.` })
     })
 
+    // A thread session of this project, not a fork or one of its subagents.
+    const threadSession = Effect.fn("ProjectChatPlugin.threadSession")(function* (sessionID: Session.ID) {
+      const found = link(yield* sessions.get(sessionID))
+      if (!found?.threadID) return
+      const project = yield* readProject(found.projectID)
+      const thread = yield* readThread(found.projectID, found.threadID)
+      if (!project || !thread || thread.sessionID !== sessionID) return
+      return { project, thread }
+    })
+    const requireThreadSession = (sessionID: Session.ID) =>
+      threadSession(sessionID).pipe(
+        Effect.flatMap((found) =>
+          found
+            ? Effect.succeed(found)
+            : Effect.fail(new ToolFailure({ message: "This session is not a thread of a project's chat." })),
+        ),
+      )
+
     yield* ctx.session.hook("context", (event) =>
       Effect.gen(function* () {
-        if (!TOOLS.some((name) => name in event.tools)) return
+        if (![...CHAT_TOOLS, ...THREAD_TOOLS].some((name) => name in event.tools)) return
         const project = yield* chatProject(event.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-        if (project) return
-        for (const name of TOOLS) delete event.tools[name]
+        if (!project) for (const name of CHAT_TOOLS) delete event.tools[name]
+        const thread = yield* threadSession(event.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+        if (!thread) for (const name of THREAD_TOOLS) delete event.tools[name]
       }),
     )
 
@@ -659,6 +690,27 @@ export const Plugin = define({
             }).pipe(Effect.mapError(toolFailure("Unable to stop the thread"))),
         })
         editor.add({
+          name: "thread_report",
+          description:
+            "Send a message to this project's chat: a question for the user, something that needs attention, or an important mid-work update. It wakes the coordinator, which tells the user. Your final response still reports the result when you finish.",
+          input: Schema.Struct({
+            text: NonEmpty.annotate({
+              description: "What the project chat and user should know or decide.",
+            }),
+          }),
+          output: Schema.String,
+          options: { codemode: false },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const found = yield* requireThreadSession(context.sessionID)
+              yield* deliverReport(found.project, found.thread, {
+                id: `${found.thread.id}_${context.id}`,
+                text: input.text,
+              })
+              return { output: "Sent to the project chat." }
+            }).pipe(Effect.mapError(toolFailure("Unable to report to the project chat"))),
+        })
+        editor.add({
           name: "project_brief",
           description:
             "Replace the project brief: the lasting facts, decisions and rules that this chat and every thread read. Send the whole brief, since what you leave out is removed.",
@@ -708,6 +760,30 @@ function slug(title: string) {
       .slice(0, 40)
       .replace(/^-+|-+$/g, "") || "thread"
   )
+}
+
+function waitingPermission(request: {
+  readonly action: string
+  readonly resources: ReadonlyArray<string>
+  readonly message?: string
+}) {
+  const resources = request.resources.length ? ` on ${request.resources.join(", ")}` : ""
+  const message = request.message ? `\n${request.message}` : ""
+  return `Needs attention: the thread is waiting for permission to ${request.action}${resources}.${message}`
+}
+
+function waitingForm(form: {
+  readonly title: string
+  readonly metadata?: Readonly<Record<string, unknown>>
+  readonly fields: ReadonlyArray<{ readonly key: string; readonly title?: string; readonly description?: string }>
+}) {
+  const fields = form.fields.map((field) => {
+    const title = field.title || field.key
+    return field.description && field.description !== title ? `${title}: ${field.description}` : title
+  })
+  const questions = fields.length ? `\n${fields.map((field) => `- ${field}`).join("\n")}` : ""
+  const what = form.metadata?.kind === "question" ? "asking you a question" : `waiting for input for "${form.title}"`
+  return `Needs attention: the thread is ${what}.${questions}`
 }
 
 function message(error: unknown) {
