@@ -499,12 +499,13 @@ describe("LocationServiceMap", () => {
           expect(blockedState.providers.some((provider) => provider.id === allowedID)).toBe(false)
           // Code Mode and media generation depend on the bundled catalog (usable image and video models), not the location.
           const media = ["generate_image", "generate_video"]
-          // Every location registers the project chat's tools, and only a project's chat offers them to the model.
+          // Every location registers the project chat's tools, and only a project's chat or thread offers them.
           const projectChat = [
             "project_brief",
             "thread_list",
             "thread_message",
             "thread_read",
+            "thread_report",
             "thread_start",
             "thread_stop",
           ]
