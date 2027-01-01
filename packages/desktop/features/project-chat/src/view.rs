@@ -11,11 +11,13 @@ use rune_theme_opencode::icons as ic;
 
 use super::{Change, Chat, Edit, Job, Load, ProjectChatHost, Status, Thread, Write, send, show, submit};
 
-const HEADING: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
-const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
-const ROW: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
-const SMALL: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
-const LABEL: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.04);
+pub use super::tiles::{tile_columns, tile_row_height, tiles_page};
+
+pub(super) const HEADING: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
+pub(super) const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
+pub(super) const ROW: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+pub(super) const SMALL: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
+pub(super) const LABEL: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).tracking(-0.04);
 
 /// The list's width beside a session, and the least room the two need together.
 const BESIDE_W: f32 = 264.0;
@@ -37,7 +39,7 @@ pub fn home_section<H: ProjectChatHost + 'static>(s: &H, p: &Pal, id: &str, dire
         _ => t!("rune.projectChat.hint").to_owned(),
     };
     let threads = chat.filter(|chat| !chat.threads.is_empty()).map(|chat| {
-        col().w_full().gap(4.0).child(group_heading(p, t!("rune.projectChat.threads"))).child(threads(s, p, chat, None))
+        col().w_full().gap(4.0).child(threads_heading::<H>(p, chat, None)).child(threads(s, p, chat, None))
     });
     Some(
         col()
@@ -94,7 +96,7 @@ pub fn beside<H: ProjectChatHost + 'static>(s: &H, p: &Pal, chat: &Chat, session
         .pb(16.0)
         .gap(16.0)
         .child(chat_row(p, &chat.directory, None, chat.session == session, false, |s: &mut H, directory, tx| super::open_chat(s, directory, tx)))
-        .child(col().key("project-chat-threads").w_full().gap(4.0).child(group_heading(p, t!("rune.projectChat.threads"))).child(threads(s, p, chat, Some(session))))
+        .child(col().key("project-chat-threads").w_full().gap(4.0).child(threads_heading::<H>(p, chat, Some(session))).child(threads(s, p, chat, Some(session))))
         .child(
             col()
                 .key("project-chat-sessions")
@@ -242,6 +244,19 @@ fn group_heading(p: &Pal, label: &str) -> El {
     row().w_full().h(28.0).px(8.0).center_y().child(text(label.to_owned()).role("heading").level(3).font(LABEL).color(p.muted))
 }
 
+fn threads_heading<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, current: Option<&str>) -> El {
+    row()
+        .w_full()
+        .h(28.0)
+        .pl(8.0)
+        .pr(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(text(t!("rune.projectChat.threads")).role("heading").level(3).font(LABEL).color(p.muted))
+        .child(spacer())
+        .child(super::tiles::tiles_button::<H>(p, chat, current))
+}
+
 fn chat_row<H: ProjectChatHost + 'static>(
     p: &Pal,
     directory: &str,
@@ -378,7 +393,7 @@ fn thread_row<H: ProjectChatHost + 'static>(p: &Pal, chat: &Chat, thread: &Threa
     }
 }
 
-fn status_label(status: Status) -> &'static str {
+pub(super) fn status_label(status: Status) -> &'static str {
     match status {
         Status::Waiting => t!("rune.projectChat.status.waiting"),
         Status::Working => t!("rune.projectChat.status.working"),
@@ -389,7 +404,7 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-fn dot(p: &Pal, status: Status) -> Color {
+pub(super) fn dot(p: &Pal, status: Status) -> Color {
     match status {
         Status::Waiting => p.warning,
         Status::Working => p.info,
