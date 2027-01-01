@@ -1,0 +1,29 @@
+# Every path where this fork may differ from upstream (shell patterns; * also matches /).
+
+# The fork's own files. Put new code here or in new files like these.
+FORK.md
+script/aaf/*
+packages/core/src/plugin/project-chat.ts
+packages/core/src/plugin/project-chat/*
+packages/core/test/plugin/project-chat.test.ts
+packages/schema/src/project-chat.ts
+packages/desktop/features/project-chat/*
+packages/desktop/apps/desktop/src/surfaces/project_chat.rs
+
+# Upstream files with a small hook for the fork. Keep this list short: each one can conflict.
+packages/core/src/plugin/internal.ts
+packages/core/test/location-layer.test.ts
+packages/desktop/Cargo.lock
+packages/desktop/Cargo.toml
+packages/desktop/apps/desktop/Cargo.toml
+packages/desktop/apps/desktop/src/dialogs/settings/split.rs
+packages/desktop/apps/desktop/src/exports.rs
+packages/desktop/apps/desktop/src/kernel.rs
+packages/desktop/apps/desktop/src/session/events/invalidate.rs
+packages/desktop/apps/desktop/src/shell/view/home.rs
+packages/desktop/apps/desktop/src/shell/view/home/list.rs
+packages/desktop/apps/desktop/src/shell/view/home/projects.rs
+packages/desktop/apps/desktop/src/shell/view/mod.rs
+packages/desktop/apps/desktop/src/surfaces/mod.rs
+packages/desktop/crates/opencode-i18n/locales/rune/en.json
+packages/desktop/features/settings/src/pages/project.rs
