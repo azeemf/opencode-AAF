@@ -13,6 +13,7 @@ pub enum Job {
     Update { id: String, change: Change },
     Remove { id: String },
     Stop { id: String, thread: String },
+    Unarchive { id: String, thread: String },
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +44,7 @@ pub enum Reply {
     Opened(Result<Chat, Failure>),
     Wrote(Result<(), Failure>),
     Stopped(Result<(), Failure>),
+    Unarchived(Result<(), Failure>),
 }
 
 /// No location is named, so the server answers from its own default folder. Chats belong to the
@@ -80,6 +82,9 @@ pub async fn execute(server: &Server, job: Job) -> Reply {
         Job::Remove { id } => Reply::Wrote(call(server, "remove", json!({ "id": id })).await.map(drop)),
         Job::Stop { id, thread } => {
             Reply::Stopped(call(server, "stop", json!({ "id": id, "threadID": thread })).await.map(drop))
+        }
+        Job::Unarchive { id, thread } => {
+            Reply::Unarchived(call(server, "unarchive", json!({ "id": id, "threadID": thread })).await.map(drop))
         }
     }
 }

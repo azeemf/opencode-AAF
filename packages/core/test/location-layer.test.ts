@@ -502,12 +502,14 @@ describe("LocationServiceMap", () => {
           // Every location registers the project chat's tools, and only a project's chat or thread offers them.
           const projectChat = [
             "project_brief",
+            "thread_archive",
             "thread_list",
             "thread_message",
             "thread_read",
             "thread_report",
             "thread_start",
             "thread_stop",
+            "thread_unarchive",
           ]
           projectChat.forEach((name) => expect(blockedState.tools.some((tool) => tool.name === name)).toBe(true))
           const builtIn = (name: string) => name !== "execute" && !media.includes(name) && !projectChat.includes(name)

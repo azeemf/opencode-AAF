@@ -24,6 +24,8 @@ export const Thread = Schema.Struct({
   title: Schema.String,
   prompt: Schema.String,
   status: ThreadStatus,
+  /** Put away after it finished. Archived threads keep their status, stay readable, and can be restored. Absent means not archived. */
+  archived: optional(Schema.Boolean),
   /** Whether to run in a worktree of its own. Folders outside version control always share the project's folder. */
   worktree: Schema.Boolean,
   sessionID: optional(Schema.String),
@@ -60,6 +62,10 @@ export interface Overview extends Schema.Schema.Type<typeof Overview> {}
 
 const Limit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))
 const errors = { not_found: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })) }
+const threadErrors = {
+  ...errors,
+  invalid_state: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String })),
+}
 
 /**
  * The project chat plugin's RPC. Chats belong to the server, not a Location, so any Location answers for all of
@@ -98,6 +104,18 @@ export const Definition = Rpc.define({
       errors,
     },
     stop: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String, threadID: Schema.String })),
+      output: Schema.toStandardSchemaV1(Overview),
+      errors,
+    },
+    /** Puts a finished thread away. Threads that are still queued or running are refused. */
+    archive: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String, threadID: Schema.String })),
+      output: Schema.toStandardSchemaV1(Overview),
+      errors: threadErrors,
+    },
+    /** Restores an archived thread to the active list. */
+    unarchive: {
       input: Schema.toStandardSchemaV1(Schema.Struct({ id: Schema.String, threadID: Schema.String })),
       output: Schema.toStandardSchemaV1(Overview),
       errors,
