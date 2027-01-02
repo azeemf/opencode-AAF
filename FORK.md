@@ -1,4 +1,4 @@
-# OpenCode AAF
+# OpenCode
 
 A fork of [anomalyco/opencode](https://github.com/anomalyco/opencode) that adds project chats and threads to the desktop app and server. It follows upstream's `dev` daily.
 
@@ -8,7 +8,7 @@ A fork of [anomalyco/opencode](https://github.com/anomalyco/opencode) that adds 
 script/aaf/build.sh
 ```
 
-Pulls `dev`, builds the server and the desktop app, and installs `~/Applications/OpenCode AAF.app`. The app never updates itself, so a fix from upstream reaches it only through this script.
+Pulls `dev`, builds the server and the desktop app, and installs `~/Applications/OpenCode.app`. The app never updates itself, so a fix from upstream reaches it only through this script.
 
 ## Keeping the fork easy to merge
 

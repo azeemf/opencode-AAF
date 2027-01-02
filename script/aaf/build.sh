@@ -5,7 +5,7 @@
 #   script/aaf/build.sh --no-pull   build the working tree as it is
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-NAME="OpenCode AAF"
+NAME="OpenCode"
 OUT="$ROOT/packages/desktop/target/aaf"
 APP="$OUT/$NAME.app"
 DEST="$HOME/Applications/$NAME.app"
