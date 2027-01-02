@@ -468,6 +468,74 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         ...PermissionParams,
       },
     }),
+    Spec.make("project-chat", {
+      description: "Manage project chats and their threads",
+      commands: [
+        Spec.make("list", {
+          description: "List project chats",
+          globalFlags: ServerFlags,
+          params: {
+            format: Flag.Literals("format", ["table", "json"]).pipe(
+              Flag.withDescription("Output format"),
+              Flag.withDefault("table"),
+            ),
+          },
+        }),
+        Spec.make("open", {
+          description: "Open or create a project's chat and print its session ID",
+          globalFlags: ServerFlags,
+          params: {
+            directory: Argument.String("directory").pipe(
+              Argument.withDescription("Project directory (default: current directory)"),
+              Argument.optional,
+            ),
+            format: Flag.Literals("format", ["table", "json"]).pipe(
+              Flag.withDescription("Output format"),
+              Flag.withDefault("table"),
+            ),
+          },
+        }),
+        Spec.make("threads", {
+          description: "List a project chat's threads",
+          globalFlags: ServerFlags,
+          params: {
+            directory: Argument.String("directory").pipe(
+              Argument.withDescription("Project directory (default: current directory)"),
+              Argument.optional,
+            ),
+            archived: Flag.Boolean("archived").pipe(
+              Flag.withDescription("Include archived threads"),
+              Flag.withDefault(false),
+            ),
+            format: Flag.Literals("format", ["table", "json"]).pipe(
+              Flag.withDescription("Output format"),
+              Flag.withDefault("table"),
+            ),
+          },
+        }),
+        Spec.make("stop", {
+          description: "Stop a thread",
+          globalFlags: ServerFlags,
+          params: {
+            threadID: Argument.String("threadID").pipe(Argument.withDescription("Thread ID to stop")),
+          },
+        }),
+        Spec.make("archive", {
+          description: "Archive a finished thread",
+          globalFlags: ServerFlags,
+          params: {
+            threadID: Argument.String("threadID").pipe(Argument.withDescription("Thread ID to archive")),
+          },
+        }),
+        Spec.make("unarchive", {
+          description: "Restore an archived thread",
+          globalFlags: ServerFlags,
+          params: {
+            threadID: Argument.String("threadID").pipe(Argument.withDescription("Thread ID to restore")),
+          },
+        }),
+      ],
+    }),
     Spec.make("session", {
       description: "Manage sessions",
       globalFlags: ServerFlags,

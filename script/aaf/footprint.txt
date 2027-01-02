@@ -9,6 +9,8 @@ packages/core/test/plugin/project-chat.test.ts
 packages/schema/src/project-chat.ts
 packages/desktop/features/project-chat/*
 packages/desktop/apps/desktop/src/surfaces/project_chat.rs
+packages/tui/src/feature-plugins/project-chat/*
+packages/cli/src/commands/handlers/project-chat/*
 
 # Upstream files with a small hook for the fork. Keep this list short: each one can conflict.
 packages/core/src/plugin/internal.ts
@@ -27,3 +29,6 @@ packages/desktop/apps/desktop/src/shell/view/mod.rs
 packages/desktop/apps/desktop/src/surfaces/mod.rs
 packages/desktop/crates/opencode-i18n/locales/rune/en.json
 packages/desktop/features/settings/src/pages/project.rs
+packages/tui/src/plugin/builtins.ts
+packages/cli/src/commands/commands.ts
+packages/cli/src/index.ts
